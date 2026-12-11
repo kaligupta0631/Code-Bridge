@@ -34,7 +34,7 @@ from pathlib import Path
 
 from .domains import DOMAINS, EXTRA_FIELDS, SAFE_DEPS, STRUTS_DEP, VULNERABLE_DEPS
 
-GENERATOR_VERSION = "0.3.0"
+GENERATOR_VERSION = "0.4.0"
 
 # (min, max) ranges drawn per project / per entity
 SIZES = {
@@ -1336,6 +1336,12 @@ def generate(seed: int, out_root: str | Path, domain: str | None = None,
         for c in characterization_cases(e):
             gt["characterization_tests"].append({"entity": e.meta["name"], "operation": e.meta["op"],
                                                  "service": f"{e.meta['name']}Service", **c})
+    # FR-G11: golden-master HTTP cases (separate RNG; other files are unaffected)
+    from codebridge.generator.golden import CASES_FILE, SEED_FILE, golden_master
+    seed_sql, gm_cases, gt["golden_master"] = golden_master(spec)
+    (proj / SEED_FILE).parent.mkdir(parents=True, exist_ok=True)
+    (proj / SEED_FILE).write_text(seed_sql)
+    (proj / CASES_FILE).write_text(json.dumps(gm_cases, indent=2))
     gt["meta"] = {"seed": seed, "generator_version": GENERATOR_VERSION, "domain": spec.domain,
                   "package": spec.package, "naming_style": spec.naming,
                   "constants_style": "inline" if spec.inline_constants else "named",

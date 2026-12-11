@@ -1,10 +1,69 @@
 # CodeBridge handoff
 
 For: Kali Gupta, or anyone continuing the project. Written 10 Dec 2026, right after the demo was built;
-updated 11 Dec 2026 when milestones M1 (Generator v1) and M2 (Analysis + harder variants) were built.
+updated 11 Dec 2026 when milestones M1 (Generator v1), M2 (Analysis + harder variants) and M3 (Sandbox)
+were built.
 Final submission: 10 Mar 2027.
 
-## 0. M2 (Analysis + harder variants): what changed on 11 Dec 2026
+## 0. M3 (Sandbox): what changed on 11 Dec 2026
+
+| M3 deliverable | Where | Status |
+| --- | --- | --- |
+| Golden-master cases (FR-G11) | `codebridge/generator/golden.py` writes `golden_master/seed.sql` and `golden_master/cases.json` into every project | Done |
+| Dockerfiles: legacy JDK 8 + Jetty 9.4, modern JDK 17 (FR-V4) | `codebridge/sandbox/docker/` (`legacy.Dockerfile`, `modern.Dockerfile`, `run.sh`), driven by `sandbox/runner.py` | Done |
+| Golden-master record and replay (FR-V5) | `sandbox/replay.py`, `routes.py`, `check.py`; `cli.py sandbox`, `migrate --sandbox`, UI selector | Done |
+| Behaviour-preservation rate | Test Gen + Sandbox agent, Gate 2 (CLI and UI), MIGRATION.md | Done |
+| SQLite checkpointer (FR-O2) | `pipeline/graph.py` (`workspace/checkpoints.sqlite`), `cli.py jobs` / `resume`, saved jobs in the UI | Done |
+
+**Golden master.** Each project gets a few seeded rows per entity (in the states the characterization
+cases need, plus a PENDING row and one row per write) and an ordered list of HTTP cases: reads (list,
+count, status filter, get, unknown id, missing id), the operation with every characterization input,
+bad input and an unknown record, then writes (create, update, block, delete) each followed by reads
+that show the effect. Expected responses come from the reference model plus a small model of the
+tables (insertion order, Java `Double.toString`, `parseAmount`/`parseLevel`, NULL read back as
+`null`/`0`/`0.0`). About 219 cases for a medium project, 84 for small, 395 for large; every endpoint
+of every web class is covered (`ground_truth.json` → `golden_master`). The generator uses a separate
+RNG, so generator 0.4.0 leaves every other file byte-identical to 0.3.0 (checked: 1,120 files in 20
+projects, ground truth equal apart from the new key).
+
+**Sandbox.** `docker` mode builds each project inside its container (legacy with Maven on a real JDK 8,
+migrated on JDK 17), loads the app's own `schema.sql` and then `seed.sql` into a fresh H2 2.2.224 file
+database, and starts the app: Jetty 9.4 runner for the legacy WAR (Jersey 1.19 + JAX-RS 1.1 API added
+to `WEB-INF/lib`, as a Java EE server would provide them; H2 on the system class path) or the Spring
+Boot jar. One container at a time, `--memory 2g --cpus 2`, port bound to 127.0.0.1, project and seed
+mounted read-only, the host's `~/.m2/repository` mounted so dependencies download once. `local` mode
+does the same on the host JDK and Maven. The legacy recording is cached by project content hash
+(`workspace/sandbox/recordings`), so pipeline retries rebuild only the migrated app.
+
+**URL mapping.** The migration changes URLs (`/x.do` → `/x`, `/api/x/...` → `/x/...`; servlet paths
+stay). `routes.py` reads web.xml, struts-config.xml and `@Path` on the legacy side and class-level
+`@RequestMapping` on the migrated side; the replay translates each request, and MIGRATION.md lists the
+changed URLs.
+
+Results (Docker, generator 0.4.0):
+
+`cli.py migrate --maven --sandbox docker --auto-approve`, one project per size and level:
+
+| Project | Size, level | Cases | Legacy = prediction | Migrated = legacy | Maven tests | Rules kept | Time |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| banking seed 42 | small, easy | 84 | 84/84 | 84/84 | 36/36 | 18/18 | 3.1 min |
+| telecom seed 5 | medium, moderate | 254 | 254/254 | 254/254 | 83/83 | 41/41 | 3.4 min |
+| banking seed 2 | medium, hard | 219 | 219/219 | 219/219 | 67/67 | 33/33 | 1.4 min (legacy recording cached) |
+| logistics seed 9 | large, hard | 395 | 395/395 | 395/395 | 110/110 | 55/55 | 4.1 min |
+
+Other checks: `cli.py sandbox` alone on banking seed 2 hard in Docker, 219/219 in 3.0 min (legacy build and
+recording about 2 min, migrated about 1 min). Local mode on JDK 24: 84/84 (70 s) and 219/219 (1.9 min);
+Jersey 1.x needs the JAXB API jars there, which local mode adds (JDK 8 in Docker has JAXB built in). UI:
+the sandbox selector, the rate at Gate 2, and reopening a job the CLI had saved. `pytest`: 80 passed
+(12 new: golden master, routes, record/replay with a stand-in HTTP app, caching, Docker command, restart
+of a paused job). `batch_eval.py --seeds 0-4 --difficulty hard`: unchanged, all 1.000.
+
+The legacy app gave exactly the predicted response to every case, so the generator's golden masters are
+exact; the migrated app reproduced every recorded response. As with the analysis scores, a perfect rate
+on generated projects is expected (the transformer was written for these templates); the sandbox earns
+its keep on real code in M5 and in M6 (rules only vs model).
+
+## 0a. M2 (Analysis + harder variants): what changed on 11 Dec 2026
 
 | M2 deliverable | Where | Status |
 | --- | --- | --- |
@@ -134,7 +193,9 @@ pip install -r requirements.txt
 streamlit run app.py                                   # UI at http://localhost:8501
 python cli.py generate --seed 42 --domain banking [--size small|medium|large] [--difficulty easy|moderate|hard]
 python cli.py analyze workspace/generated/banking-legacy-42
-python cli.py migrate workspace/generated/banking-legacy-42 --maven   # gates ask in the terminal
+python cli.py migrate workspace/generated/banking-legacy-42 --maven --sandbox docker   # gates ask in the terminal
+python cli.py jobs                                     # saved jobs; `python cli.py resume <id>` continues one
+python cli.py sandbox <legacy project> <migrated project> --mode docker   # golden master only
 python scripts/batch_eval.py --seeds 0-49 --size medium --difficulty hard --pmd   # dataset-level scores + PMD/CPD
 python scripts/batch_eval.py --seeds 0-49 --difficulty hard --scanners    # OSV-Scanner + Semgrep vs ground truth
 python scripts/batch_eval.py --seeds 0-49 --difficulty hard --ablate all  # M1 analyzer; or --ablate dispatch,...
@@ -172,7 +233,10 @@ Demo script for the viva (about 5 minutes):
 | `codebridge/tools.py` | Finds PMD, OSV-Scanner and Semgrep (env var, PATH, `~/tools`) |
 | `codebridge/transform/rule_based.py` | Rules T1 to T13, legacy → Spring Boot (T12: DataSource into controllers that run JDBC; T13: interface-typed fields kept) |
 | `codebridge/transform/model_transformer.py` | Loads the fine-tuned model from `models/` if present |
-| `codebridge/pipeline/graph.py` | LangGraph: JobState, 9 agents, 2 gates, retry loop, publish |
+| `codebridge/generator/golden.py` | Golden-master seed and ordered HTTP cases with predicted responses (FR-G11) |
+| `codebridge/sandbox/runner.py`, `docker/` | Builds and runs legacy (JDK 8 + Jetty 9.4) or migrated (JDK 17) app on seeded H2, in Docker or on the local JDK |
+| `codebridge/sandbox/replay.py`, `routes.py`, `check.py` | Record legacy, map URLs, replay migrated, preservation rate |
+| `codebridge/pipeline/graph.py` | LangGraph: JobState, 9 agents, 2 gates, retry loop, publish, SQLite checkpoints, job list |
 | `app.py`, `cli.py` | UI and command line |
 | `training/` | Pair export, Kaggle training, evaluation |
 | `docs/` | SRS.md, this file (CLAUDE.md is at the repo root) |
@@ -181,16 +245,17 @@ Demo script for the viva (about 5 minutes):
 
 1. ~~Generated projects are 1,100 to 1,700 lines~~ Done in M1 (size knob).
 2. ~~Only 3 domains~~ Done in M1 (5 domains).
-2a. FR-G14 asks for JDK 8. The release check compiles with `--release 8` (Java 8 API) on JDK 17+, and tests run on the newer JVM. A real JDK 8 run comes with the M3 Docker image.
+2a. FR-G14 asks for JDK 8. The release check compiles with `--release 8` (Java 8 API) on JDK 17+, and tests run on the newer JVM. Since M3 the Docker sandbox builds and runs legacy projects on a real JDK 8 (all sandbox runs so far built and served correctly); `release_check.py` itself still uses the host JDK, which is faster for 50 projects.
 2b. Same-domain projects are fairly similar (5-gram Jaccard about 0.5 on average; the 0.6 filter re-seeded 9 of 50 slots). The difficulty levels did not change this (hard dataset: mean 0.263, max 0.600, 9 re-seeded), because they add the same constructs to every project. More structural variety (different layering, other frameworks) is still open.
 2c. The SRS split for the model (FR-M1) does not place telecom. `training/export_pairs.py` puts it in train for now; decide before M4.
 2d. Copy-paste detection is per class (5+ identical statements). Cross-class JDBC boilerplate is not labelled. Measured in M2: CPD across files has precision 0.446 (518 false alarms on 50 hard projects, mostly DAO boilerplate); same-file CPD is exact but misses short clones (recall 0.541). Explain both in the report.
 2e. The PMD baseline uses stock rules with PMD's default thresholds. Its definitions differ from FR-A7 (GodClass uses WMC/ATFD/TCC metrics and never fires here; NcssCount counts statements, not lines), and no stock PMD rule covers string-built SQL. Report it as "an off-the-shelf tool on our ground truth", not as a tuned competitor.
 2f. Rapid type analysis only sees `new X()`. Real code that creates objects through a DI container, `Class.forName` or factories will show live overrides as dead. The same goes for reflection with a target whose type is unknown (for example `Object`). Expect this in M5 and add entry-point configuration there.
 2g. `training/export_pairs.py` has `--difficulty`; decide in M4 whether the pairs mix levels (moderate/hard add predicate methods, nested ifs and T13 fields).
-3. No golden-master HTTP tests yet. Behaviour is checked with service-level characterization tests and a static rule-preservation check.
+3. ~~No golden-master HTTP tests~~ Done in M3. Left: cases are replayed in order on one seeded database, so a wrong write in the migrated app can also change later reads (the mismatch list then shows the first case that differs, which is the one to look at). Only status and body are compared, not headers. Error responses (5xx) compare by status only. Real projects (M5) have no generated cases: cases will need to come from the endpoint analysis plus recorded responses.
 4. ~~OSV-Scanner and Semgrep are not wired in~~ Done in M2. Left: OSV-Scanner cannot resolve versions inherited from `spring-boot-starter-parent`, so the migrated project's 4 starters are listed as "not checked" rather than scanned (a resolved SBOM from Maven in the M3 sandbox would fix this). Semgrep runs 4 local rules (CWE-89, 209, 470, 396) offline; `CODEBRIDGE_SEMGREP_CONFIG=p/java` uses the registry pack but needs the network.
-5. The checkpointer is in memory (`InMemorySaver`). A UI restart loses paused jobs. Switch to SQLite.
+5. ~~The checkpointer is in memory~~ SQLite since M3. Left: the UI lists saved jobs per project only; the full job list (FR-O8) and gate timing (FR-O5) are M5. `langgraph-checkpoint-sqlite` is pinned to 3.1.3 because 3.2.0 pulls in `meteorjson`, a package first published on 9 Dec 2026; revisit once it has a track record.
+6. The sandbox needs about 2 GB per container plus Docker Desktop's VM; on an 8 GB laptop, close other apps. Disk: Docker Desktop's disk image is about 4 GB and each release check leaves a Maven `target/` per project (about 9 MB each); drive C: filled up during M3, and removing the 125 `target/` folders in `workspace/` freed space. Delete old `workspace/` folders when space runs low; everything there can be regenerated. Jetty 9.4 and Jersey 1.x are end-of-life (fine for a legacy sandbox, never for the migrated code). The images fetch Jetty runner, H2 and Jersey from Maven Central when first built.
 6. The model has not been trained. The pipeline uses the rule-based transformer.
 7. The transformer only knows the generator's code shapes. Real projects will need more rules (or the model).
 8. String-built SQL is reported, not fixed.
@@ -204,7 +269,7 @@ Demo script for the viva (about 5 minutes):
 | M0 | 10–12 Dec | Demo | Done |
 | M1 | 13–26 Dec (built 11 Dec) | Generator v1 | 5 domains; size knob reaches 3,000+ lines; copy-paste smell; JDBC-in-servlet style; similarity check; `scripts/release_check.py` (mvn package + tests + lizard) passes on 50 projects |
 | M2 | 27 Dec–9 Jan (built 11 Dec) | Analysis + harder variants | Difficulty levels (reflection, interfaces, rules split across methods, nested ifs); PMD baseline; OSV-Scanner + Semgrep wired in; scores on 50 projects per difficulty |
-| M3 | 10–23 Jan | Sandbox | Dockerfiles for legacy (JDK 8 + Jetty) and modern (JDK 17); golden-master record and replay; behaviour-preservation rate; SQLite checkpointer |
+| M3 | 10–23 Jan (built 11 Dec) | Sandbox | Dockerfiles for legacy (JDK 8 + Jetty) and modern (JDK 17); golden-master record and replay; behaviour-preservation rate; SQLite checkpointer |
 | M4 | 24 Jan–6 Feb | Own model | Export 13k to 22k verified pairs; train CodeT5+ 220M on Kaggle; held-out-domain results; model wired in with parse + compile check; fallback rate reported |
 | M5 | 7–20 Feb | Full pipeline on real code | DayTrader 7 and 2 SCARF apps through the pipeline; transformer rules for their patterns; gate timing; job list in UI |
 | M6 | 21–27 Feb | Experiments | Baselines (OpenRewrite, rules only, model only), ablations, realism (KS), diversity (Jaccard), gate study with 10+ reviewed migrations |
@@ -236,18 +301,24 @@ Buffer: if M4 slips, skip the Qwen stretch model. If M5 slips, use one real app 
 | OSV-Scanner with `--no-resolve` on direct dependencies | Matches the CVE table's scope and the SRS command; transitive resolution did not work for parent-managed versions |
 | Semgrep with local rules, offline, metrics off | Works without network or a semgrep.dev account; the registry pack stays one variable away |
 | Tests never run PMD, the scanners or Java | `tests/conftest.py` forces the offline fallback; adapters are tested on recorded tool output |
+| Golden-master responses predicted by the generator, then checked on the real legacy app | Two independent oracles: a mismatch on the legacy side is a generator bug, on the migrated side a migration bug; without Docker the migrated app can still be checked against the predictions |
+| Replay in order on one seeded database (not a fresh database per case) | One app start per side instead of hundreds; writes are placed last, each on its own row |
+| Migrated URLs keep the transformer's clean paths, mapped for the replay | Changing the transformer to keep `.do` and `/api` would hide a real client-visible change; MIGRATION.md lists it instead |
+| Sandbox builds inside the container, sequentially, 2 GB each | Real JDK 8 build for the legacy side (FR-G14 gap 2a) and fits an 8 GB laptop |
+| Docker containers bind to 127.0.0.1, mounts read-only | The legacy apps are deliberately insecure (SQL concatenation) |
 
 ## 7. Accounts and access
 
-- Code will live in a separate GitHub account that the project owner will provide. Never push to or link Apurva's personal GitHub.
+- Code lives in the project owner's repository: github.com/kaligupta0631/Code-Bridge (public). `workspace/`, `.venv/` and the report PDF are not committed. Never push to or link Apurva's personal GitHub.
 - Kaggle account for training (phone verification is needed to enable GPUs).
 - No API keys are needed. Do not add any LLM API key to the project.
 
 ## 8. First week checklist
 
-- [ ] Create the GitHub repo in the provided account; commit this code as-is.
+- [x] Create the GitHub repo in the provided account; commit this code as-is (github.com/kaligupta0631/Code-Bridge; M3 on branch `m3-sandbox`).
 - [x] Run `pytest`, the UI, and one `--maven` migration on your laptop.
 - [ ] Read `generate.py` top to bottom; it explains the marker trick.
 - [x] M1: size knob, healthcare and telecom packs, copy-paste smell, JDBC-in-servlet, similarity check, release check.
 - [x] M2: difficulty levels, analyses for them, PMD + CPD baseline, OSV-Scanner + Semgrep, scores on 50 projects per level.
+- [x] M3: golden-master cases, Docker sandbox (JDK 8 + Jetty, JDK 17), record and replay, preservation rate, SQLite checkpoints.
 - [ ] Decide where telecom goes in the model split (gap 2c) and whether pair export mixes levels (gap 2g).

@@ -2,8 +2,9 @@
 
 Nine agents share one JobState. Two human gates pause the graph with
 `interrupt()`; the reviewer's decision resumes it with `Command(resume=...)`.
-The checkpointer stores the state after every node, so a gate can wait for
-hours and the job resumes exactly where it stopped.
+The checkpointer (SQLite, `workspace/checkpoints.sqlite`) stores the state after
+every node, so a gate can wait for hours, the UI or CLI can restart, and the job
+resumes exactly where it stopped (FR-O2).
 
     ingestion -> comprehension -> dependency_graph -> risk_deadcode -> planner
         -> GATE 1 (plan)  --reject--> planner
@@ -15,20 +16,24 @@ from __future__ import annotations
 
 import json
 import operator
+import os
 import re
 import shutil
+import sqlite3
 import subprocess
 import time
+import uuid
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Annotated, TypedDict
 
-from langgraph.checkpoint.memory import InMemorySaver
+from langgraph.checkpoint.sqlite import SqliteSaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command, interrupt
 
 from ..analysis.analyzers import build_call_graph, business_rules, dead_code, entry_points, risk_ranking, smells
 from ..analysis.javaparse import ingest
+from ..sandbox.check import golden_check, summary as golden_summary
 from ..security.scanners import code_scan, dependency_scan
 from ..transform.model_transformer import load_model
 from ..transform.rule_based import transform_project
@@ -42,6 +47,7 @@ class JobState(TypedDict, total=False):
     output_dir: str
     meta: dict
     run_maven: bool
+    run_sandbox: str  # off | auto | docker | local: golden-master record and replay (FR-V4, FR-V5)
     ingestion: dict
     comprehension: dict
     graph: dict
@@ -248,11 +254,19 @@ def test_sandbox_agent(s: JobState):
         res["maven_tail"] = (proc.stdout + proc.stderr)[-2000:]
     elif s.get("run_maven"):
         res["maven"] = "skipped: Maven with JDK 17+ not found"
-    ok = not lost and (res["maven"] == "passed" or res["maven"].startswith("skipped"))
+    # 3) golden master: legacy app recorded, migrated app replayed, both on a seeded H2 database
+    gm_ok = True
+    if s.get("run_sandbox", "off") != "off":
+        gm = res["golden_master"] = golden_check(s["project_dir"], s["staging_dir"], s["run_sandbox"],
+                                                 log=lambda m: None)
+        gm_ok = gm["status"].startswith("skipped") or (gm["status"] == "ran" and gm["rate"] == 1.0)
+    ok = not lost and gm_ok and (res["maven"] == "passed" or res["maven"].startswith("skipped"))
     res["passed"] = bool(ok)
     msg = (f"rules preserved {len(ra & rb)}/{len(rb)}; {n_tests} characterization tests carried over; "
            f"maven: {res['maven']}" + (f" ({res.get('tests_run')} run, {res.get('tests_failed')} failed)"
                                        if 'tests_run' in res else ""))
+    if "golden_master" in res:
+        msg += "; " + golden_summary(res["golden_master"])
     return {"tests": res, "retries": s.get("retries", 0) + (0 if ok else 1), "events": ev("Test Gen + Sandbox", msg)}
 
 
@@ -267,6 +281,8 @@ def documentation_agent(s: JobState):
              f"{len(p['remove_dead_branches'])} branches",
              f"- Business rules preserved: {t['rules_after']}/{t['rules_before']}",
              f"- Characterization tests: {t['characterization_tests']} (Maven: {t['maven']})",
+             f"- Behaviour preservation: " + (golden_summary(t["golden_master"]) if "golden_master" in t
+                                              else "golden master not run"),
              f"- Dependency CVEs: {len(sec['cves_before'])} before, {len(sec['cves_after'])} after",
              f"- Code findings for the reviewer: {len(sec['code_findings_after'])}",
              f"- Scanners: {sec.get('scanner', 'offline')}" + (
@@ -280,6 +296,16 @@ def documentation_agent(s: JobState):
     lines += ["", "## Endpoint changes", "",
               "- Struts `*.do` URLs map to the same path without `.do`.",
               "- JAX-RS resources keep their paths under the Spring context root (no `/api` prefix)."]
+    routes = [r for r in t.get("golden_master", {}).get("routes", []) if r["legacy"] != r["modern"]]
+    if routes:
+        lines += ["", "| Legacy URL | New URL |", "| --- | --- |"]
+        lines += [f"| `{r['legacy']}{'/...' if r['prefix'] else ''}` | `{r['modern']}{'/...' if r['prefix'] else ''}` |"
+                  for r in routes]
+    mism = t.get("golden_master", {}).get("preservation", {}).get("mismatches", [])
+    if mism:
+        lines += ["", "## Golden-master differences", ""]
+        lines += [f"- `{x['id']}` {x['endpoint']}: expected {x['expected']['status']} `{x['expected']['body'][:80]}`, "
+                  f"got {x['actual']['status']} `{x['actual']['body'][:80]}`" for x in mism]
     md = "\n".join(lines) + "\n"
     Path(s["staging_dir"], "MIGRATION.md").write_text(md)
     return {"docs": {"markdown": md}, "events": ev("Documentation", "wrote MIGRATION.md")}
@@ -350,7 +376,63 @@ def build_graph(checkpointer=None):
     g.add_edge("documentation", "gate2")
     g.add_conditional_edges("gate2", after_gate2, ["publish", "planner"])
     g.add_edge("publish", END)
-    return g.compile(checkpointer=checkpointer or InMemorySaver())
+    return g.compile(checkpointer=checkpointer if checkpointer is not None else sqlite_checkpointer())
+
+
+# ----------------------------------------------------------------------------
+# jobs (FR-O2): checkpoints in SQLite, so paused jobs survive a restart
+# ----------------------------------------------------------------------------
+def checkpoint_path() -> Path:
+    return Path(os.environ.get("CODEBRIDGE_CHECKPOINTS", "workspace/checkpoints.sqlite"))
+
+
+def sqlite_checkpointer(path: str | Path | None = None) -> SqliteSaver:
+    path = Path(path or checkpoint_path())
+    path.parent.mkdir(parents=True, exist_ok=True)
+    saver = SqliteSaver(sqlite3.connect(str(path), check_same_thread=False))
+    saver.setup()
+    return saver
+
+
+def job_config(thread_id: str | None = None) -> dict:
+    return {"configurable": {"thread_id": thread_id or str(uuid.uuid4())}}
+
+
+def job_result(graph, cfg) -> dict:
+    """The job's saved state in the shape `graph.invoke` returns (with `__interrupt__` at a gate)."""
+    snap = graph.get_state(cfg)
+    res = dict(snap.values)
+    if snap.interrupts:
+        res["__interrupt__"] = list(snap.interrupts)
+    return res
+
+
+def job_status(graph, cfg) -> dict:
+    snap = graph.get_state(cfg)
+    v = snap.values
+    if snap.interrupts:
+        status = f"waiting at gate {snap.interrupts[0].value.get('gate')}"
+    elif v.get("published"):
+        status = "published"
+    elif snap.next:
+        status = f"unfinished, next: {snap.next[0]}"   # running now, or the process ended mid-run (resume continues)
+    else:
+        status = "finished"
+    return {"thread_id": cfg["configurable"]["thread_id"], "project_dir": v.get("project_dir", ""),
+            "project": Path(v.get("project_dir", "")).name, "status": status, "updated": snap.created_at or "",
+            "next": list(snap.next)}
+
+
+def list_jobs(graph) -> list[dict]:
+    """Every job in the checkpointer, most recently updated first."""
+    saver = graph.checkpointer
+    if isinstance(saver, SqliteSaver):
+        with saver.lock:
+            ids = [r[0] for r in saver.conn.execute("SELECT DISTINCT thread_id FROM checkpoints")]
+    else:
+        ids = list(dict.fromkeys(t.config["configurable"]["thread_id"] for t in saver.list(None)))
+    jobs = [job_status(graph, job_config(i)) for i in ids]
+    return sorted(jobs, key=lambda j: j["updated"], reverse=True)
 
 
 def pending_interrupt(result):
@@ -358,4 +440,5 @@ def pending_interrupt(result):
     return intr[0].value if intr else None
 
 
-__all__ = ["build_graph", "Command", "pending_interrupt", "JobState"]
+__all__ = ["build_graph", "Command", "pending_interrupt", "JobState", "job_config", "job_result", "job_status",
+           "list_jobs", "sqlite_checkpointer"]

@@ -32,7 +32,10 @@ Optional: tick "Compile and run the characterization tests" if JDK 17+ and Maven
 ```bash
 python cli.py generate --seed 42 --domain banking [--size small|medium|large] [--difficulty easy|moderate|hard]
 python cli.py analyze workspace/generated/banking-legacy-42
-python cli.py migrate workspace/generated/banking-legacy-42 [--maven]
+python cli.py migrate workspace/generated/banking-legacy-42 [--maven] [--sandbox auto|docker|local]
+python cli.py jobs                                  # saved migration jobs (they survive a restart)
+python cli.py resume <job id>                       # continue a job waiting at a gate
+python cli.py sandbox workspace/generated/banking-legacy-42 workspace/staging/banking-modern-42   # golden master only
 python scripts/batch_eval.py --seeds 0-49 [--size medium] [--difficulty hard]   # dataset-level scores for the report
 python scripts/batch_eval.py --seeds 0-49 --difficulty hard --pmd --scanners    # + PMD/CPD, OSV-Scanner, Semgrep
 python scripts/batch_eval.py --seeds 0-49 --difficulty hard --ablate all        # the M1 analyzer, for comparison
@@ -53,9 +56,21 @@ None is needed to run CodeBridge. When one is installed, the Security Scan agent
 
 OSV-Scanner sends the dependency coordinates (group, artifact, version) to api.osv.dev. Semgrep runs offline with the local rules in `codebridge/security/semgrep_rules.yml` and metrics off; set `CODEBRIDGE_SEMGREP_CONFIG=p/java` to use the registry pack instead. `CODEBRIDGE_SCANNERS=off` forces the offline fallback.
 
+### Optional: Docker sandbox (golden master)
+
+`--sandbox docker` (or the sandbox selector in the UI) runs the legacy project on JDK 8 with Jetty 9.4 and the migrated project on JDK 17 with Spring Boot, each in its own container capped at 2 GB, one after the other, on an H2 database loaded with the same seed. The legacy app answers the golden-master cases in `golden_master/cases.json`; the migrated app gets the same requests (legacy URLs mapped to the new ones) and the behaviour-preservation rate is the share of identical responses. It needs Docker Desktop running; the two images (`codebridge/sandbox/docker/`) are built on first use from `maven:3.9-eclipse-temurin-8` and `maven:3.9-eclipse-temurin-17` and fetch Jetty runner, H2 and Jersey from Maven Central. Your `~/.m2/repository` is mounted so dependencies are downloaded once. `--sandbox local` does the same on this machine's JDK and Maven, and `auto` picks Docker when it is running. A run takes about 3 minutes per project; the legacy recording is cached.
+
+Migration jobs are checkpointed to `workspace/checkpoints.sqlite` after every step, so a job waiting at a gate survives a restart of the UI or CLI.
+
 `make_dataset.py` re-seeds any project whose 5-gram Jaccard similarity to an earlier one is above 0.6 and writes `manifest.json` (seeds, sizes, LOC, SHA-256 per project, pairwise similarity). `release_check.py` releases a project only if `mvn package` passes with `--release 8`, every characterization test runs and passes, and our complexity equals lizard's on every method.
 
 ## What was verified
+
+Dec 11, 2026 (generator 0.4.0, milestone M3: golden master, Docker sandbox, SQLite checkpoints):
+
+- Full pipeline with `--maven --sandbox docker` on four projects (small easy, moderate, hard, large hard): every Maven test passes, every business rule is kept, and the migrated app returns the same response as the legacy app on every golden-master case (84, 254, 219 and 395 cases). The legacy app, built and run on JDK 8 with Jetty 9.4, matched the generator's predicted responses on all of them.
+- A run takes 1.5 to 4 minutes per project; local mode (no Docker) gives the same results.
+- Generator 0.4.0 changes no existing file (1,120 files in 20 projects compared with 0.3.0); it only adds `golden_master/`. `pytest tests`: 80 passed.
 
 Dec 11, 2026 (generator 0.3.0, milestone M2: difficulty levels, PMD baseline, OSV-Scanner and Semgrep):
 
@@ -86,19 +101,20 @@ Perfect scores on generated data are expected at this stage, because the analyse
 
 ## Not in the demo yet
 
-- Running the legacy app over HTTP in Docker and recording golden-master responses (the demo checks behaviour through service-level characterization tests plus a business-rule preservation check).
 - The trained model (`training/` has the export, Kaggle training and evaluation scripts; not yet run).
 
 ## Layout
 
 ```
 codebridge/generator/   domains.py (domain packs, CVE table), generate.py (spec, sizes, templates, ground truth),
-                        similarity.py (5-gram Jaccard)
+                        golden.py (golden-master seed and HTTP cases), similarity.py (5-gram Jaccard)
 codebridge/analysis/    javaparse.py (tree-sitter ingestion), analyzers.py (call graph with interface dispatch
                         and reflection, dead code, smells, business rules, CVEs, risk), run.py
 codebridge/transform/   rule_based.py (rules T1 to T13), model_transformer.py (slot for the trained model)
-codebridge/pipeline/    graph.py (LangGraph: 9 agents, 2 interrupt() gates, retry loop)
+codebridge/pipeline/    graph.py (LangGraph: 9 agents, 2 interrupt() gates, retry loop, SQLite checkpoints)
 codebridge/security/    scanners.py (OSV-Scanner, Semgrep, offline fallback), semgrep_rules.yml
+codebridge/sandbox/     runner.py (Docker or local JDK), docker/ (images), replay.py, routes.py, check.py
+                        (golden master: record legacy, replay migrated, preservation rate)
 codebridge/evaluation/  score.py (precision, recall, F1, MAE against ground truth), pmd_baseline.py (PMD + CPD)
 codebridge/tools.py     finds the optional external tools
 training/               export_pairs.py, train_codet5_kaggle.py, evaluate_model.py

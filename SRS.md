@@ -156,10 +156,10 @@ Status: **Done** = in the 10 Dec demo, **Partial**, **Todo**.
 | FR-G8 | Inject business rules of at least 5 shapes (minimum value, blocked status, limit from record, combined threshold, tiered computation), with seeded thresholds. Record the statement, formal condition, outcome and span for each. | M | Done |
 | FR-G9 | Add 3 to 6 dependencies with known CVEs and at least 1 safe dependency to pom.xml. Record the CVE ids and severity for each. | M | Done |
 | FR-G10 | Generate characterization tests (JUnit 4) that hit every rule and both sides of every boundary, with expected values from a Python reference model. | M | Done |
-| FR-G11 | Generate golden-master HTTP cases (request, seeded database state, expected response) for every endpoint. | M | Todo |
+| FR-G11 | Generate golden-master HTTP cases (request, seeded database state, expected response) for every endpoint. | M | Done (M3: `golden_master/seed.sql` + ordered `cases.json`, every endpoint covered; predictions checked against the running legacy app) |
 | FR-G12 | Produce 3,000 to 8,000 non-blank lines of main code per project, controlled by a size parameter. | M | Done (M1: medium 3,300 to 4,500, large 5,500 to 6,500) |
 | FR-G13 | Reject a project whose 5-gram Jaccard similarity to any earlier project exceeds 0.6, and re-seed it. | S | Done (M1: `scripts/make_dataset.py`) |
-| FR-G14 | Release a project only if `mvn package` passes on JDK 8, all characterization tests pass, and our CC equals lizard's on every method. | M | Done (M1: `scripts/release_check.py`, compiled with `--release 8` on JDK 17+; a run on a real JDK 8 comes with the M3 Docker image) |
+| FR-G14 | Release a project only if `mvn package` passes on JDK 8, all characterization tests pass, and our CC equals lizard's on every method. | M | Done (M1: `scripts/release_check.py`, compiled with `--release 8` on JDK 17+; M3: the Docker sandbox builds and runs every legacy project on a real JDK 8) |
 | FR-G15 | Provide batch generation of N projects with a dataset manifest (seeds, versions, sizes, checksums). | M | Done (M1: `scripts/make_dataset.py`, manifest.json) |
 | FR-G16 | Provide harder variants (difficulty levels): reflection-based calls, interfaces with several implementations, rules spread across methods, nested ifs. | S | Done (`--difficulty easy\|moderate\|hard`) |
 
@@ -184,13 +184,13 @@ Status: **Done** = in the 10 Dec demo, **Partial**, **Todo**.
 | ID | Requirement | Priority | Status |
 | --- | --- | --- | --- |
 | FR-O1 | Implement the pipeline as a LangGraph StateGraph with one shared JobState (Appendix B). | M | Done |
-| FR-O2 | Checkpoint state after every node to SQLite, so a paused job survives a restart. | M | Partial (in-memory only) |
+| FR-O2 | Checkpoint state after every node to SQLite, so a paused job survives a restart. | M | Done (M3: `workspace/checkpoints.sqlite`; `cli.py jobs` / `resume`) |
 | FR-O3 | Gate 1 pauses with `interrupt()` and shows the plan. Approve continues. Reject returns to the Planner with the reviewer's comment. | M | Done |
 | FR-O4 | Gate 2 pauses and shows diffs, security results and test results. Approve publishes. Reject returns to the Planner, then Gate 1 again. | M | Done |
 | FR-O5 | Record reviewer name, decision, comment and time spent at each gate. | M | Partial (no timing) |
 | FR-O6 | Retry Transformation up to 3 times when sandbox tests fail, then continue to Gate 2 with the failures shown. | M | Done |
 | FR-O7 | Write nothing to the output folder until Gate 2 approves. | M | Done |
-| FR-O8 | Support a list of jobs and resuming any paused job from the UI. | S | Todo |
+| FR-O8 | Support a list of jobs and resuming any paused job from the UI. | S | Partial (M3: saved jobs per project in the migration tab, and `cli.py jobs`; a full job list is M5) |
 
 #### 3.1.4 Planning and transformation (FR-T)
 
@@ -221,8 +221,8 @@ Status: **Done** = in the 10 Dec demo, **Partial**, **Todo**.
 | FR-V1 | Carry characterization tests into the migrated project (JUnit 4 → 5) and add a Spring context test. | M | Done |
 | FR-V2 | Check statically that every recovered business rule survives with the same resolved condition and outcome. | M | Done |
 | FR-V3 | Run `mvn test` on the migrated project and parse surefire reports. | M | Done (local Maven) |
-| FR-V4 | Run legacy and migrated apps in Docker (JDK 8 + Jetty, JDK 17 + Spring Boot), each with an H2 database seeded the same way and capped at 2 GB RAM. | M | Todo |
-| FR-V5 | Record golden-master responses on the legacy app and replay them on the migrated app. Report the behaviour-preservation rate. | M | Todo |
+| FR-V4 | Run legacy and migrated apps in Docker (JDK 8 + Jetty, JDK 17 + Spring Boot), each with an H2 database seeded the same way and capped at 2 GB RAM. | M | Done (M3: `codebridge/sandbox`, one container at a time; local-JDK fallback) |
+| FR-V5 | Record golden-master responses on the legacy app and replay them on the migrated app. Report the behaviour-preservation rate. | M | Done (M3: rate at Gate 2 and in MIGRATION.md; legacy URLs mapped to the new ones) |
 
 #### 3.1.7 Documentation agent (FR-D)
 
@@ -313,7 +313,7 @@ Acceptance: all M requirements are Done, and the final report contains the resul
 
 ```json
 {
-  "meta": {"seed": 42, "generator_version": "0.3.0", "domain": "logistics",
+  "meta": {"seed": 42, "generator_version": "0.4.0", "domain": "logistics",
            "package": "com.shipfast.logistics", "naming_style": "camel", "constants_style": "named",
            "size": "medium", "difficulty": "easy|moderate|hard",
            "features": {"nested_if": 5, "split_rule": 11, "audit_sink": 5, "reflection": 5, "computed_name": 3},
@@ -338,17 +338,27 @@ Acceptance: all M requirements are Done, and the final report contains the resul
                     "cves": [{"id": "CVE-2019-17571", "severity": "CRITICAL"}]}],
   "characterization_tests": [{"entity": "Shipment", "operation": "book", "service": "ShipmentService",
                               "why": "tier boundary", "num": 1000000.0, "level": 5, "status": "ACTIVE",
-                              "param": 9000.0, "expected": "OK:freight=25.00"}]
+                              "param": 9000.0, "expected": "OK:freight=25.00"}],
+  "golden_master": {"dir": "golden_master", "cases": 219, "seed_rows": 60, "endpoints": 57,
+                    "endpoints_covered": 57, "by_kind": {"read": 81, "operation": 100, "write": 38}}
 }
 ```
 
-To be added: `golden_master` (HTTP cases).
+`golden_master/seed.sql` holds the seeded rows; `golden_master/cases.json` the ordered cases:
+
+```json
+{"format": 1, "seed_sql": "golden_master/seed.sql", "ordered": true,
+ "cases": [{"id": "card-07", "entity": "Card", "style": "jaxrs", "kind": "read|operation|write",
+            "why": "input above record limit", "endpoint": "Card POST /{id}/charge",
+            "request": {"method": "POST", "path": "/api/card/CAR-102/charge", "query": {"purchase": "200.0"}},
+            "expected": {"status": 200, "body": "REJECTED:EXCEEDS_CREDIT_LIMIT"}}]}
+```
 
 ## Appendix B: JobState (shared pipeline state)
 
 | Key | Written by | Content |
 | --- | --- | --- |
-| project_dir, staging_dir, output_dir, meta, run_maven | caller | Inputs |
+| project_dir, staging_dir, output_dir, meta, run_maven, run_sandbox | caller | Inputs (`run_sandbox`: off, auto, docker or local) |
 | ingestion | Ingestion | Class list, LOC, deps, entry configs |
 | comprehension | Comprehension | Business rules, class summaries |
 | graph | Dependency Graph | Edges, entry points |
@@ -357,7 +367,7 @@ To be added: `golden_master` (HTTP cases).
 | gate1 / gate2 | Gates | approved, reviewer, comment (to add: seconds spent) |
 | transform | Transformation | Log, diffs, file map, model stats |
 | security | Security Scan | CVEs and findings before and after |
-| tests | Test Gen + Sandbox | Rule preservation, test counts, Maven result |
+| tests | Test Gen + Sandbox | Rule preservation, test counts, Maven result, golden master (rate, mismatches, URL map) |
 | docs | Documentation | MIGRATION.md text |
 | published | Orchestrator | Output folder and zip |
 | retries | Test node | Transformation retry count |

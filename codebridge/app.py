@@ -1,6 +1,5 @@
 """CodeBridge demo UI.   Run:  streamlit run app.py"""
 import json
-import uuid
 from pathlib import Path
 
 import pandas as pd
@@ -10,11 +9,19 @@ from codebridge.analysis.run import analyze
 from codebridge.evaluation.score import score
 from codebridge.generator.domains import DOMAINS
 from codebridge.generator.generate import DEFAULT_DIFFICULTY, DEFAULT_SIZE, DIFFICULTIES, SIZES, generate
-from codebridge.pipeline.graph import Command, build_graph, pending_interrupt
+from codebridge.pipeline.graph import (Command, build_graph, job_config, job_result, job_status, list_jobs,
+                                       pending_interrupt)
+from codebridge.sandbox.check import summary as golden_summary
 
 WS = Path("workspace")
 st.set_page_config(page_title="CodeBridge", layout="wide")
 ss = st.session_state
+
+
+@st.cache_resource
+def get_graph():
+    """One graph for all sessions, checkpointed to workspace/checkpoints.sqlite (jobs survive a restart)."""
+    return build_graph()
 
 st.title("CodeBridge")
 st.caption("Zero-LLM legacy Java EE generator with ground truth, plus a 9-agent LangGraph pipeline "
@@ -131,17 +138,34 @@ with tab_an:
 
 # ---------------------------------------------------------------------------- migration
 with tab_mig:
+    graph = get_graph()
     run_mvn = st.checkbox("Compile and run the characterization tests in the sandbox (needs JDK 17+ and Maven; "
                           "about 1 minute the first time)", value=False)
+    sandbox = st.selectbox("Golden-master sandbox: record the legacy app, replay on the migrated app",
+                           ["off", "auto", "docker", "local"],
+                           help="docker: JDK 8 + Jetty and JDK 17 containers (2 GB each); local: this machine's "
+                                "JDK and Maven; auto: Docker if it is running. A few minutes per run.")
     if st.button("Start migration job", type="primary"):
-        ss.graph = build_graph()
-        ss.job = {"configurable": {"thread_id": str(uuid.uuid4())}}
+        ss.job = job_config()
         name = proj.name.replace("legacy", "modern")
         with st.spinner("Agents running..."):
-            ss.result = ss.graph.invoke({"project_dir": str(proj.resolve()),
-                                         "staging_dir": str((WS / "staging" / name).resolve()),
-                                         "output_dir": str((WS / "migrated" / name).resolve()),
-                                         "meta": m, "run_maven": run_mvn, "events": []}, ss.job)
+            ss.result = graph.invoke({"project_dir": str(proj.resolve()),
+                                      "staging_dir": str((WS / "staging" / name).resolve()),
+                                      "output_dir": str((WS / "migrated" / name).resolve()),
+                                      "meta": m, "run_maven": run_mvn, "run_sandbox": sandbox, "events": []}, ss.job)
+    saved = [j for j in list_jobs(graph) if j["project_dir"] == str(proj.resolve())]
+    if saved:
+        with st.expander(f"Saved jobs for this project ({len(saved)})"):
+            label = {f"{j['updated'][:19]}  {j['status']}  ({j['thread_id'][:8]})": j for j in saved}
+            pick = st.selectbox("Job", list(label))
+            if st.button("Open job"):
+                ss.job = job_config(label[pick]["thread_id"])
+                st_ = job_status(graph, ss.job)
+                with st.spinner("Loading job..."):
+                    ss.result = job_result(graph, ss.job)
+                    if pending_interrupt(ss.result) is None and st_["next"]:
+                        ss.result = graph.invoke(None, ss.job)   # stopped mid-run: continue
+                st.rerun()
     if "result" in ss:
         res = ss.result
         payload = pending_interrupt(res)
@@ -150,8 +174,8 @@ with tab_mig:
 
         def resume(approved, who, comment):
             with st.spinner("Agents running..."):
-                ss.result = ss.graph.invoke(Command(resume={"approved": approved, "reviewer": who or "reviewer",
-                                                            "comment": comment}), ss.job)
+                ss.result = graph.invoke(Command(resume={"approved": approved, "reviewer": who or "reviewer",
+                                                         "comment": comment}), ss.job)
             st.rerun()
 
         if payload and payload["gate"] == 1:
@@ -183,6 +207,16 @@ with tab_mig:
             st.caption(f"Scanners: {sec.get('scanner', 'offline')}" + (
                 f". Not checked (version managed by the parent POM): {', '.join(sec['unchecked_after'])}"
                 if sec.get("unchecked_after") else ""))
+            if "golden_master" in t:
+                gm = t["golden_master"]
+                (st.success if gm.get("rate") == 1.0 else st.warning)(golden_summary(gm))
+                if gm.get("preservation", {}).get("mismatches"):
+                    with st.expander("Golden-master differences"):
+                        st.dataframe(pd.DataFrame([{"case": x["id"], "endpoint": x["endpoint"],
+                                                    "expected": x["expected"]["body"][:120],
+                                                    "got": x["actual"]["body"][:120]}
+                                                   for x in gm["preservation"]["mismatches"]]),
+                                     width="stretch", hide_index=True)
             if sec["code_findings_after"]:
                 st.warning("Open security findings for the reviewer:\n\n" + "\n".join(
                     f"- {f['rule']} in `{f['class']}` line {f['start_line']}" for f in sec["code_findings_after"]))

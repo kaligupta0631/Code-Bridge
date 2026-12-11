@@ -28,7 +28,10 @@ python -m pytest -q tests                                 # fast, no Java needed
 streamlit run app.py                                      # UI
 python cli.py generate --seed 42 --domain banking [--size small|medium|large] [--difficulty easy|moderate|hard]
 python cli.py analyze workspace/generated/banking-legacy-42
-python cli.py migrate workspace/generated/banking-legacy-42 [--maven] [--auto-approve]
+python cli.py migrate workspace/generated/banking-legacy-42 [--maven] [--sandbox auto|docker|local] [--auto-approve]
+python cli.py jobs                                        # saved jobs (workspace/checkpoints.sqlite)
+python cli.py resume <job id>                             # continue a job after a restart
+python cli.py sandbox <legacy project> <migrated project> [--mode docker|local]   # golden master only
 python scripts/batch_eval.py --seeds 0-19 [--size medium] [--difficulty hard] # all scores must stay at their current level
 python scripts/batch_eval.py --seeds 0-49 --difficulty hard --pmd --scanners  # + PMD/CPD baseline, OSV-Scanner, Semgrep
 python scripts/batch_eval.py --seeds 0-19 --difficulty hard --ablate all      # M1 analyzer (FR-G16 analyses off)
@@ -45,6 +48,7 @@ After changing the generator, check three things: `pytest` passes, `batch_eval.p
 codebridge/
   generator/   domains.py  data only: domain packs, CVE table, filler fields
                generate.py build_spec(seed) -> render_* templates -> finalize() -> files + ground truth
+               golden.py   golden-master seed.sql + ordered HTTP cases with predicted responses (FR-G11)
   analysis/    javaparse.py  tree-sitter -> ProjectModel (ClassInfo, MethodInfo, cc)
                analyzers.py  call graph (+ dispatch, reflection), entry points, dead code, smells,
                              business rules (+ nested ifs, predicate methods), CVEs, risk; ablation()
@@ -53,10 +57,14 @@ codebridge/
                pmd_baseline.py, pmd_ruleset.xml  PMD + CPD smell baseline (FR-E2)
                similarity.py 5-gram Jaccard over Java tokens (dataset diversity filter)
   security/    scanners.py   OSV-Scanner + Semgrep (semgrep_rules.yml), offline fallback (FR-S1/S2/S4)
+  sandbox/     runner.py     run legacy (JDK 8 + Jetty 9.4) / migrated (JDK 17) app on seeded H2: Docker or local
+               docker/       legacy.Dockerfile, modern.Dockerfile, run.sh (built once, IMAGE_VERSION tag)
+               replay.py, routes.py, check.py  golden master: record legacy, replay migrated, preservation rate
   tools.py     find_tool(): PMD_HOME / OSV_SCANNER / SEMGREP, PATH, then CODEBRIDGE_TOOLS (~/tools)
   transform/   rule_based.py rules T1..T13, transform_project()
                model_transformer.py  optional fine-tuned model, falls back to rules
-  pipeline/    graph.py      JobState, 9 agent nodes, gate1/gate2 interrupts, retry loop, publish
+  pipeline/    graph.py      JobState, 9 agent nodes, gate1/gate2 interrupts, retry loop, publish,
+                             SQLite checkpointer, list_jobs / job_result for resuming
 app.py, cli.py  UI and CLI    training/  pair export, Kaggle training, evaluation
 scripts/        batch_eval.py, make_dataset.py (FR-G13/15), release_check.py (FR-G14)
 ```
@@ -70,7 +78,10 @@ Pipeline order: ingestion → comprehension → dependency_graph → risk_deadco
 - **Size knob.** `SIZES` in `generate.py` sets entity count, filler columns and CRUD operations per entity. `small` is about 1,300 to 2,000 lines, `medium` (default) 3,300 to 4,500, `large` 5,500 to 6,500.
 - **Difficulty knob (FR-G16).** `DIFFICULTIES` in `generate.py`: `easy` (default) is byte-identical to generator 0.2.0; `moderate` and `hard` add nested-if combo rules, rules split into private predicate methods, web classes logging through the `AuditSink` interface (`MailAuditSink` never instantiated), and `LegacyHelper.invoke(service, "auditTrail", rec)` reflective calls (`hard` also builds the name by concatenation). Features come from a separate RNG in `apply_difficulty()`, so the base project (entities, rules, deps) is the same at every level, and each non-easy project has every feature at least once.
 - **Analyzer features and ablation.** The analyses for the harder variants (`dispatch`, `reflection`, `nested_ifs`, `predicates`) can be switched off with `ablation(...)` in `analyzers.py` or `batch_eval.py --ablate`; with all four off the analyzer behaves as in M1. Keep that true when adding analyses for new variants.
-- **External tools are optional.** PMD, OSV-Scanner and Semgrep are found by `codebridge/tools.py`; every caller falls back to built-in analysis and reports which source it used. The test suite sets `CODEBRIDGE_SCANNERS=off` (`tests/conftest.py`) and uses recorded tool output; never make a test depend on Java, PMD, network or the scanners.
+- **External tools are optional.** PMD, OSV-Scanner and Semgrep are found by `codebridge/tools.py`; every caller falls back to built-in analysis and reports which source it used. The test suite sets `CODEBRIDGE_SCANNERS=off` (`tests/conftest.py`) and uses recorded tool output; never make a test depend on Java, PMD, network, Docker or the scanners.
+- **Golden master (FR-G11).** `generator/golden.py` writes `golden_master/seed.sql` and `golden_master/cases.json` (ordered HTTP cases with expected responses from the reference model; reads and operations first, writes last, each on its own row). It uses its own RNG, so other files do not change. A new endpoint or response format needs a case and a matching prediction; the Docker record step checks the predictions against the real legacy app (`legacy_vs_expected` must stay 100%).
+- **Sandbox.** Containers run one at a time, capped at 2 GB, ports on 127.0.0.1 only, project and seed mounted read-only. Change `docker/*` → bump `IMAGE_VERSION` in `runner.py`. Legacy recordings are cached in `workspace/sandbox/recordings` by project content hash. Migrated URLs differ (`/x.do` → `/x`, `/api/x` → `/x`); `routes.py` maps them for the replay and MIGRATION.md lists them.
+- **Checkpoints.** `build_graph()` uses SQLite at `CODEBRIDGE_CHECKPOINTS` (default `workspace/checkpoints.sqlite`); tests point it at a temp folder. Pass a checkpointer explicitly in tests that need isolation.
 - **Threshold smells.** `long_method` and `god_class` are defined by size (SRS FR-A7), so `threshold_smells()` records them from method markers and the class span rather than from markers. All other smells are injected with markers.
 - **Copy-paste smell** = 5 or more consecutive statements repeated verbatim inside one class (`CLONE_MIN_STATEMENTS`). Templates must not repeat 5 statements in a class by accident; cross-class JDBC boilerplate is intentionally out of scope.
 - **Web templates and the transformer.** Every `out.print(...)` is followed by `return;`/`return null;` or ends the method (T6), a request parameter is declared at most once per method (T5), and JAX-RS endpoints use only `@PathParam`/`@QueryParam` with distinct (verb, path) pairs.
