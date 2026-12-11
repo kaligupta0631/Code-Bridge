@@ -1,0 +1,5 @@
+* text=auto
+# Scripts and Dockerfiles run inside Linux containers
+*.sh text eol=lf
+*Dockerfile text eol=lf
+*.pdf binary

@@ -1,0 +1,204 @@
+"""CodeBridge demo UI.   Run:  streamlit run app.py"""
+import json
+import uuid
+from pathlib import Path
+
+import pandas as pd
+import streamlit as st
+
+from codebridge.analysis.run import analyze
+from codebridge.evaluation.score import score
+from codebridge.generator.domains import DOMAINS
+from codebridge.generator.generate import DEFAULT_DIFFICULTY, DEFAULT_SIZE, DIFFICULTIES, SIZES, generate
+from codebridge.pipeline.graph import Command, build_graph, pending_interrupt
+
+WS = Path("workspace")
+st.set_page_config(page_title="CodeBridge", layout="wide")
+ss = st.session_state
+
+st.title("CodeBridge")
+st.caption("Zero-LLM legacy Java EE generator with ground truth, plus a 9-agent LangGraph pipeline "
+           "that migrates it to Spring Boot 3 behind two human review gates.")
+
+# ---------------------------------------------------------------------------- sidebar
+with st.sidebar:
+    st.header("1. Generate a legacy project")
+    seed = st.number_input("Seed", min_value=0, value=42, step=1)
+    domain = st.selectbox("Domain", ["random"] + sorted(DOMAINS))
+    size = st.selectbox("Size", list(SIZES), index=list(SIZES).index(DEFAULT_SIZE),
+                        help="small ~1,300-2,000 lines, medium ~3,300-4,500, large ~5,500-6,500")
+    difficulty = st.selectbox("Difficulty", list(DIFFICULTIES), index=list(DIFFICULTIES).index(DEFAULT_DIFFICULTY),
+                              help="moderate and hard add reflective calls, interfaces with several "
+                                   "implementations, rules split into predicate methods and nested ifs")
+    if st.button("Generate", type="primary", width="stretch"):
+        p, gt = generate(int(seed), WS / "generated", None if domain == "random" else domain, size, difficulty)
+        ss.project, ss.gt = str(p), gt
+        for k in ("analysis", "score", "job", "result"):
+            ss.pop(k, None)
+    existing = sorted(str(p) for p in (WS / "generated").glob("*-legacy-*") if p.is_dir())
+    if existing:
+        pick = st.selectbox("Or open an existing project", [""] + existing)
+        if pick and pick != ss.get("project"):
+            ss.project = pick
+            ss.gt = json.loads(Path(pick, "ground_truth.json").read_text())
+            for k in ("analysis", "score", "job", "result"):
+                ss.pop(k, None)
+    st.divider()
+    st.markdown("**No LLM API is used anywhere.** The transformation slot accepts the team's own fine-tuned "
+                "model; without one, the rule-based transformer runs.")
+
+if "project" not in ss:
+    st.info("Pick a seed and press **Generate** in the sidebar to start.")
+    st.stop()
+
+proj, gt = Path(ss.project), ss.gt
+m = gt["meta"]
+tab_gen, tab_an, tab_mig = st.tabs(["Generated project", "Analysis vs ground truth", "Migration pipeline"])
+
+# ---------------------------------------------------------------------------- generated project
+with tab_gen:
+    c = st.columns(6)
+    c[0].metric("Domain", m["domain"])
+    c[1].metric("Lines of code", m["loc_main"])
+    c[2].metric("Methods", len(gt["methods"]))
+    c[3].metric("Dead-code items", len(gt["dead_code"]))
+    c[4].metric("Business rules", len(gt["business_rules"]))
+    c[5].metric("CVEs", sum(len(d["cves"]) for d in gt["dependencies"]))
+    st.write("Entities and web styles: " + ", ".join(
+        f"`{e['name']}` ({e['web_style']}" + (", JDBC in web class" if e.get("data_access") == "web_jdbc" else "") + ")"
+        for e in m["entities"]) + f". Size: `{m.get('size', 'small')}`, difficulty: `{m.get('difficulty', 'easy')}`, naming style: `{m['naming_style']}`, "
+                                  f"constants: `{m['constants_style']}`.")
+    left, right = st.columns([1, 2])
+    files = sorted(p.relative_to(proj).as_posix() for p in proj.rglob("*") if p.is_file()
+                   and "target" not in p.parts and p.suffix in (".java", ".xml", ".sql", ".json"))
+    f = left.radio("Files", files, label_visibility="collapsed")
+    lang = {"java": "java", "xml": "xml", "sql": "sql", "json": "json"}[f.rsplit(".", 1)[1]]
+    right.code(Path(proj, f).read_text(), language=lang, line_numbers=True)
+    with st.expander("Business rules in the ground truth"):
+        st.dataframe(pd.DataFrame(gt["business_rules"])[["id", "entity", "statement", "formal", "outcome", "file",
+                                                          "start_line", "end_line"]], width="stretch")
+    with st.expander("Dead code and smells in the ground truth"):
+        st.dataframe(pd.DataFrame(gt["dead_code"]), width="stretch")
+        st.dataframe(pd.DataFrame(gt["smells"]), width="stretch")
+    with st.expander("Dependencies and CVEs in the ground truth"):
+        st.dataframe(pd.DataFrame([{**{k: d[k] for k in ("groupId", "artifactId", "version")},
+                                    "cves": ", ".join(c["id"] for c in d["cves"]) or "none"}
+                                   for d in gt["dependencies"]]), width="stretch")
+
+# ---------------------------------------------------------------------------- analysis
+with tab_an:
+    if st.button("Run analysis and score it against the ground truth", type="primary"):
+        with st.spinner("Parsing with tree-sitter and analysing..."):
+            ss.analysis = analyze(proj)
+            ss.score = score(ss.analysis, gt)
+    if "score" in ss:
+        sc, an = ss.score, ss.analysis
+        rows = [{"Task": "Cyclomatic complexity (exact match)", "Ours": sc["complexity"]["exact_match_rate"],
+                 "Baseline": sc["complexity"].get("lizard_exact_match_rate"), "Baseline tool": "lizard"}]
+        for key, label, base, bname in [
+            ("dead_methods", "Dead methods (F1)", "dead_methods_naive_baseline", "no-callers check"),
+            ("dead_branches", "Dead branches (F1)", None, ""),
+            ("smells_overall", "Code smells (F1)", None, ""),
+            ("business_rules", "Business rules (F1)", None, ""),
+            ("cves", "Dependency CVEs (F1)", None, "")]:
+            rows.append({"Task": label, "Ours": sc[key]["f1"],
+                         "Baseline": sc[base]["f1"] if base else None, "Baseline tool": bname})
+        st.subheader("Scores against the ground truth")
+        st.dataframe(pd.DataFrame(rows), width="stretch", hide_index=True)
+        st.caption("The no-callers baseline misses dead code that is only called by other dead code "
+                   "(for example a dead helper that calls a private query builder). Our reachability "
+                   "analysis follows the call graph from the real entry points in web.xml, struts-config.xml "
+                   "and @Path classes.")
+        a, b = st.columns(2)
+        a.subheader("Risk ranking")
+        a.dataframe(pd.DataFrame(an["risk"])[["class", "level", "risk", "max_cc", "fan_in", "fan_out", "smells"]],
+                    width="stretch", hide_index=True)
+        b.subheader("Dead code found")
+        b.dataframe(pd.DataFrame(an["dead_code"]["dead_methods"])[["class", "method", "reason"]],
+                    width="stretch", hide_index=True)
+        st.subheader("Business rules recovered from code")
+        st.dataframe(pd.DataFrame(an["business_rules"])[["class", "method", "start_line", "statement"]],
+                     width="stretch", hide_index=True)
+        st.subheader("Class-level call graph")
+        edges = {(u.split(".")[0], v.split(".")[0]) for u, v in an["call_graph"] if u.split(".")[0] != v.split(".")[0]}
+        dot = "digraph { rankdir=LR; node [shape=box, fontsize=10];\n" + "\n".join(
+            f'"{u}" -> "{v}";' for u, v in sorted(edges)) + "\n}"
+        st.graphviz_chart(dot)
+        with st.expander("Complexity per method (ours vs lizard)"):
+            st.dataframe(pd.DataFrame([{**{k: x[k] for k in ("class", "method", "start_line", "cc")},
+                                        "lizard": an["lizard_cc"].get(f"{x['file']}:{x['start_line']}")}
+                                       for x in an["methods"]]), width="stretch", hide_index=True)
+
+# ---------------------------------------------------------------------------- migration
+with tab_mig:
+    run_mvn = st.checkbox("Compile and run the characterization tests in the sandbox (needs JDK 17+ and Maven; "
+                          "about 1 minute the first time)", value=False)
+    if st.button("Start migration job", type="primary"):
+        ss.graph = build_graph()
+        ss.job = {"configurable": {"thread_id": str(uuid.uuid4())}}
+        name = proj.name.replace("legacy", "modern")
+        with st.spinner("Agents running..."):
+            ss.result = ss.graph.invoke({"project_dir": str(proj.resolve()),
+                                         "staging_dir": str((WS / "staging" / name).resolve()),
+                                         "output_dir": str((WS / "migrated" / name).resolve()),
+                                         "meta": m, "run_maven": run_mvn, "events": []}, ss.job)
+    if "result" in ss:
+        res = ss.result
+        payload = pending_interrupt(res)
+        with st.expander("Agent log", expanded=True):
+            st.dataframe(pd.DataFrame(res.get("events", [])), width="stretch", hide_index=True)
+
+        def resume(approved, who, comment):
+            with st.spinner("Agents running..."):
+                ss.result = ss.graph.invoke(Command(resume={"approved": approved, "reviewer": who or "reviewer",
+                                                            "comment": comment}), ss.job)
+            st.rerun()
+
+        if payload and payload["gate"] == 1:
+            st.subheader("Human Gate 1: review the migration plan")
+            p = payload["plan"]
+            st.write(f"Plan revision {p['revision']}. Target: {p['target']}.")
+            st.dataframe(pd.DataFrame(p["steps"]), width="stretch", hide_index=True)
+            st.write(f"Dead code to remove: {len(p['remove_dead_classes'])} classes, "
+                     f"{len(p['remove_dead_methods'])} methods, {len(p['remove_dead_branches'])} branches.")
+            st.dataframe(pd.DataFrame(p["remove_dead_methods"])[["class", "method", "reason"]],
+                         width="stretch", hide_index=True)
+            who = st.text_input("Reviewer name", key="g1who")
+            comment = st.text_input("Comment (to keep something, write e.g. `keep LegacyHelper.padLeft`)", key="g1c")
+            c1, c2 = st.columns(2)
+            if c1.button("Approve plan", type="primary"):
+                resume(True, who, comment)
+            if c2.button("Reject and re-plan"):
+                resume(False, who, comment)
+        elif payload and payload["gate"] == 2:
+            st.subheader("Human Gate 2: review the code diff, security scan and tests")
+            sec, t = payload["security"], payload["tests"]
+            c = st.columns(4)
+            c[0].metric("Files changed", len(payload["diffs"]))
+            c[1].metric("Dependency CVEs", len(sec["cves_after"]), delta=len(sec["cves_after"]) - len(sec["cves_before"]),
+                        delta_color="inverse")
+            c[2].metric("Business rules preserved", f"{t['rules_after']}/{t['rules_before']}")
+            c[3].metric("Sandbox tests", t["maven"] if "tests_run" not in t
+                        else f"{t['tests_run'] - t['tests_failed']}/{t['tests_run']} pass")
+            st.caption(f"Scanners: {sec.get('scanner', 'offline')}" + (
+                f". Not checked (version managed by the parent POM): {', '.join(sec['unchecked_after'])}"
+                if sec.get("unchecked_after") else ""))
+            if sec["code_findings_after"]:
+                st.warning("Open security findings for the reviewer:\n\n" + "\n".join(
+                    f"- {f['rule']} in `{f['class']}` line {f['start_line']}" for f in sec["code_findings_after"]))
+            d = st.selectbox("Diff", [x["legacy"] + "  ->  " + x["modern"] for x in payload["diffs"]])
+            st.code(next(x["diff"] for x in payload["diffs"] if x["legacy"] + "  ->  " + x["modern"] == d),
+                    language="diff")
+            who = st.text_input("Reviewer name", key="g2who")
+            comment = st.text_input("Comment", key="g2c")
+            c1, c2 = st.columns(2)
+            if c1.button("Approve and publish", type="primary"):
+                resume(True, who, comment)
+            if c2.button("Reject (back to planner)"):
+                resume(False, who, comment)
+        elif res.get("published"):
+            st.success(f"Published to {res['published']['dir']}")
+            st.download_button("Download migrated Spring Boot project (.zip)",
+                               Path(res["published"]["zip"]).read_bytes(),
+                               file_name=Path(res["published"]["zip"]).name)
+            st.markdown(res["docs"]["markdown"])

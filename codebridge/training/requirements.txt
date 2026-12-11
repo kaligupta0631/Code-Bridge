@@ -1,0 +1,5 @@
+# Only needed for training (Kaggle/Colab) or to run the trained model on the laptop.
+torch
+transformers>=4.44
+datasets
+accelerate

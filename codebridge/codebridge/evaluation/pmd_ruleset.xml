@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<ruleset name="codebridge-smell-baseline"
+         xmlns="http://pmd.sourceforge.net/ruleset/2.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://pmd.sourceforge.net/ruleset/2.0.0 https://pmd.sourceforge.io/ruleset_2_0_0.xsd">
+    <description>
+        FR-E2 baseline: the stock PMD rules closest to each CodeBridge smell type, with PMD's own
+        default thresholds (nothing tuned to the generator). Mapping in pmd_baseline.py.
+    </description>
+    <rule ref="category/java/design.xml/GodClass"/>
+    <rule ref="category/java/design.xml/NcssCount"/>
+    <rule ref="category/java/design.xml/MutableStaticState"/>
+    <rule ref="category/java/errorprone.xml/EmptyCatchBlock"/>
+    <rule ref="category/java/bestpractices.xml/AvoidPrintStackTrace"/>
+    <rule ref="category/java/errorprone.xml/AvoidLiteralsInIfCondition"/>
+</ruleset>

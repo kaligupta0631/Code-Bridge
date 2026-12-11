@@ -1,0 +1,61 @@
+# Local Semgrep rules for the Security Scan agent (FR-S2). They run offline with
+# `semgrep --config <this file> --metrics=off`. Set CODEBRIDGE_SEMGREP_CONFIG=p/java to use the
+# registry pack instead (downloads rules from semgrep.dev).
+rules:
+  - id: cwe-89-sql-built-by-concatenation
+    languages: [java]
+    severity: ERROR
+    message: SQL text built by string concatenation reaches a JDBC call (CWE-89 SQL injection). Use bind parameters.
+    metadata: {cwe: "CWE-89", category: security}
+    patterns:
+      - pattern-either:
+          - pattern: $X.executeQuery($Q, ...)
+          - pattern: $X.executeUpdate($Q, ...)
+          - pattern: $X.execute($Q, ...)
+          - pattern: $X.addBatch($Q, ...)
+          - pattern: $X.prepareStatement($Q, ...)
+          - pattern: $X.prepareCall($Q, ...)
+          - patterns:
+              - pattern-inside: |
+                  String $V = $Q;
+                  ...
+              - pattern-either:
+                  - pattern: $X.executeQuery($V, ...)
+                  - pattern: $X.executeUpdate($V, ...)
+                  - pattern: $X.execute($V, ...)
+                  - pattern: $X.prepareStatement($V, ...)
+      - metavariable-pattern:
+          metavariable: $Q
+          patterns:
+            - pattern-either:
+                - pattern: '"..." + $E'
+                - pattern: '$E + "..."'
+
+  - id: cwe-209-stack-trace-printed
+    languages: [java]
+    severity: INFO
+    message: Exception swallowed after printing the stack trace (CWE-209 information exposure, error hidden).
+    metadata: {cwe: "CWE-209", category: security}
+    pattern: $E.printStackTrace();
+
+  - id: cwe-470-reflection-with-variable-name
+    languages: [java]
+    severity: WARNING
+    message: Method looked up by a name that is not a literal (CWE-470 unsafe reflection). Restrict the names allowed.
+    metadata: {cwe: "CWE-470", category: security}
+    patterns:
+      - pattern-either:
+          - pattern: $T.getClass().getMethod($NAME, ...)
+          - pattern: $T.getClass().getDeclaredMethod($NAME, ...)
+      - metavariable-pattern:
+          metavariable: $NAME
+          patterns:
+            - pattern-not: '"..."'
+
+  - id: cwe-396-catch-generic-exception
+    languages: [java]
+    severity: INFO
+    message: Catching java.lang.Exception hides unrelated failures (CWE-396).
+    metadata: {cwe: "CWE-396", category: security}
+    pattern: |
+      try { ... } catch (Exception $E) { ... }

@@ -1,0 +1,254 @@
+"""Ingestion: parse a Java project with tree-sitter into plain Python data.
+
+Output (ProjectModel) is what every later agent reads: classes, fields, methods,
+parameters, local variable types, call sites, object creations, annotations,
+and per-method cyclomatic complexity.
+"""
+from __future__ import annotations
+
+import re
+import xml.etree.ElementTree as ET
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import tree_sitter_java as tsj
+from tree_sitter import Language, Parser
+
+JAVA = Language(tsj.language())
+_PARSER = Parser(JAVA)
+
+DECISION_NODES = {"if_statement", "for_statement", "enhanced_for_statement", "while_statement",
+                  "do_statement", "catch_clause", "ternary_expression"}
+
+
+def txt(n) -> str:
+    return n.text.decode("utf8") if n is not None else ""
+
+
+def base_type(t: str) -> str:
+    t = re.sub(r"<.*>", "", t).replace("[]", "").strip()
+    return t.split(".")[-1]
+
+
+def walk(n):
+    yield n
+    for c in n.children:
+        yield from walk(c)
+
+
+def cyclomatic(body) -> int:
+    """McCabe: 1 + decision points (branches, loops, catch, ternary, case labels, && and ||)."""
+    if body is None:
+        return 1
+    cc = 1
+    for n in walk(body):
+        if n.type in DECISION_NODES:
+            cc += 1
+        elif n.type == "switch_label" and not any(c.type == "default" for c in n.children):
+            cc += 1
+        elif n.type == "binary_expression":
+            op = n.child_by_field_name("operator")
+            if op is not None and op.type in ("&&", "||"):
+                cc += 1
+    return cc
+
+
+@dataclass
+class MethodInfo:
+    cls: str
+    name: str
+    file: str
+    start: int
+    end: int
+    params: dict
+    locals: dict
+    annotations: list
+    modifiers: str
+    cc: int
+    calls: list = field(default_factory=list)   # (receiver_text|None, name, line)
+    news: list = field(default_factory=list)    # type names
+    is_ctor: bool = False
+    node: object = None
+
+    @property
+    def key(self):
+        return f"{self.cls}.{self.name}"
+
+    @property
+    def loc(self):
+        return self.end - self.start + 1
+
+
+@dataclass
+class ClassInfo:
+    name: str
+    file: str
+    package: str
+    start: int
+    end: int
+    superclass: str | None
+    interfaces: list
+    annotations: list
+    fields: dict            # name -> type
+    field_mods: dict        # name -> modifiers text
+    field_values: dict      # name -> initializer text
+    field_nodes: dict
+    init_calls: list
+    init_news: list
+    methods: list
+    node: object = None
+
+    @property
+    def is_bean(self) -> bool:
+        return self.package.endswith(".model") or "Serializable" in self.interfaces
+
+
+@dataclass
+class ProjectModel:
+    root: Path
+    classes: dict                       # name -> ClassInfo
+    sources: dict                       # rel path -> text
+    pom: dict = field(default_factory=dict)
+    web_entry_classes: list = field(default_factory=list)
+    struts_actions: list = field(default_factory=list)
+
+    def all_methods(self):
+        for c in self.classes.values():
+            yield from c.methods
+
+
+def _annotations(mod_node):
+    out = []
+    if mod_node is None:
+        return out
+    for c in mod_node.children:
+        if c.type in ("marker_annotation", "annotation"):
+            out.append(txt(c.child_by_field_name("name")))
+    return out
+
+
+def _modifiers(n):
+    for c in n.children:
+        if c.type == "modifiers":
+            return c
+    return None
+
+
+def _collect_calls(node, mi_calls, mi_news):
+    for n in walk(node):
+        if n.type == "method_invocation":
+            obj = n.child_by_field_name("object")
+            mi_calls.append((txt(obj) if obj is not None else None, txt(n.child_by_field_name("name")),
+                             n.start_point[0] + 1))
+        elif n.type == "object_creation_expression":
+            mi_news.append(base_type(txt(n.child_by_field_name("type"))))
+
+
+def parse_file(path: Path, rel: str) -> list[ClassInfo]:
+    src = path.read_bytes()
+    tree = _PARSER.parse(src)
+    root = tree.root_node
+    pkg = ""
+    for c in root.children:
+        if c.type == "package_declaration":
+            pkg = txt(c).replace("package", "").replace(";", "").strip()
+    classes = []
+    for cnode in [n for n in walk(root) if n.type in ("class_declaration", "interface_declaration")]:
+        name = txt(cnode.child_by_field_name("name"))
+        sc = cnode.child_by_field_name("superclass")
+        itf = cnode.child_by_field_name("interfaces")
+        ci = ClassInfo(name=name, file=rel, package=pkg, start=cnode.start_point[0] + 1,
+                       end=cnode.end_point[0] + 1,
+                       superclass=base_type(txt(sc).replace("extends", "")) if sc is not None else None,
+                       interfaces=[base_type(txt(t)) for t in walk(itf) if t.type == "type_identifier"] if itf else [],
+                       annotations=_annotations(_modifiers(cnode)), fields={}, field_mods={}, field_values={},
+                       field_nodes={}, init_calls=[], init_news=[], methods=[], node=cnode)
+        body = cnode.child_by_field_name("body")
+        for mem in body.named_children:
+            if mem.type == "field_declaration":
+                ftype = base_type(txt(mem.child_by_field_name("type")))
+                mods = txt(_modifiers(mem))
+                for d in mem.children:
+                    if d.type == "variable_declarator":
+                        fname = txt(d.child_by_field_name("name"))
+                        ci.fields[fname] = ftype
+                        ci.field_mods[fname] = mods
+                        ci.field_nodes[fname] = mem
+                        val = d.child_by_field_name("value")
+                        ci.field_values[fname] = txt(val)
+                        if val is not None:
+                            _collect_calls(val, ci.init_calls, ci.init_news)
+            elif mem.type in ("method_declaration", "constructor_declaration"):
+                is_ctor = mem.type == "constructor_declaration"
+                mname = txt(mem.child_by_field_name("name"))
+                params = {}
+                for p in walk(mem.child_by_field_name("parameters")):
+                    if p.type == "formal_parameter":
+                        params[txt(p.child_by_field_name("name"))] = base_type(txt(p.child_by_field_name("type")))
+                mbody = mem.child_by_field_name("body")
+                locs = {}
+                if mbody is not None:
+                    for n in walk(mbody):
+                        if n.type == "local_variable_declaration":
+                            t = base_type(txt(n.child_by_field_name("type")))
+                            for d in n.children:
+                                if d.type == "variable_declarator":
+                                    locs[txt(d.child_by_field_name("name"))] = t
+                        elif n.type == "enhanced_for_statement":
+                            locs[txt(n.child_by_field_name("name"))] = base_type(txt(n.child_by_field_name("type")))
+                mods = _modifiers(mem)
+                mi = MethodInfo(cls=name, name=mname, file=rel, start=mem.start_point[0] + 1,
+                                end=mem.end_point[0] + 1, params=params, locals=locs,
+                                annotations=_annotations(mods), modifiers=txt(mods), cc=cyclomatic(mbody),
+                                is_ctor=is_ctor, node=mem)
+                if mbody is not None:
+                    _collect_calls(mbody, mi.calls, mi.news)
+                ci.methods.append(mi)
+        classes.append(ci)
+    return classes
+
+
+def _xml_strip_ns(tree):
+    for el in tree.iter():
+        if isinstance(el.tag, str) and "}" in el.tag:
+            el.tag = el.tag.split("}", 1)[1]
+    return tree
+
+
+def parse_pom(path: Path) -> dict:
+    if not path.exists():
+        return {"dependencies": [], "parent": None}
+    root = _xml_strip_ns(ET.parse(path)).getroot()
+    deps = []
+    for d in root.iter("dependency"):
+        g = lambda k: (d.findtext(k) or "").strip()
+        deps.append({"groupId": g("groupId"), "artifactId": g("artifactId"), "version": g("version"),
+                     "scope": g("scope") or "compile"})
+    par = root.find("parent")
+    parent = None
+    if par is not None:
+        parent = {"groupId": par.findtext("groupId"), "artifactId": par.findtext("artifactId"),
+                  "version": par.findtext("version")}
+    java = root.findtext("properties/maven.compiler.source") or root.findtext("properties/java.version")
+    return {"dependencies": deps, "parent": parent, "java_version": java,
+            "packaging": root.findtext("packaging") or "jar"}
+
+
+def ingest(project_dir: str | Path) -> ProjectModel:
+    root = Path(project_dir)
+    classes, sources = {}, {}
+    for p in sorted((root / "src/main/java").rglob("*.java")):
+        rel = p.relative_to(root).as_posix()
+        sources[rel] = p.read_text()
+        for c in parse_file(p, rel):
+            classes[c.name] = c
+    pm = ProjectModel(root=root, classes=classes, sources=sources, pom=parse_pom(root / "pom.xml"))
+    webxml = root / "src/main/webapp/WEB-INF/web.xml"
+    if webxml.exists():
+        wx = _xml_strip_ns(ET.parse(webxml)).getroot()
+        pm.web_entry_classes = [base_type(s.text.strip()) for s in wx.iter("servlet-class")]
+    sc = root / "src/main/webapp/WEB-INF/struts-config.xml"
+    if sc.exists():
+        sx = ET.parse(sc).getroot()
+        pm.struts_actions = [(a.get("path"), base_type(a.get("type"))) for a in sx.iter("action")]
+    return pm
