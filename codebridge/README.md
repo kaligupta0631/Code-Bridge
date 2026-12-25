@@ -5,7 +5,7 @@ CodeBridge has two parts:
 1. **Generator**: a zero-LLM, seeded, template-driven generator of legacy Java EE projects (Servlets, Struts 1, JAX-RS, raw JDBC, Maven, web.xml) with an exact `ground_truth.json`: per-method cyclomatic complexity, dead code, smells, business rules, vulnerable dependencies with CVEs, and characterization tests. Five domains (banking, insurance, logistics, healthcare, telecom), three sizes (`small` about 1,500 lines, `medium` about 3,800, `large` about 6,000) and three difficulty levels (`easy`, `moderate`, `hard`: reflective calls, interfaces with several implementations, rules split into predicate methods, nested ifs).
 2. **Modernization pipeline**: nine agents in a LangGraph state machine that migrate a project to Spring Boot 3, with two human approval gates.
 
-No LLM API is used anywhere. The transformation step has a slot for the team's own fine-tuned model (`training/`); until it is trained, a rule-based transformer does the work.
+No LLM API is used anywhere. The transformation step uses the team's own fine-tuned model (CodeT5+ 220M, `training/`) when it is present, checked by a parse and a compile step, and the rule-based transformer otherwise. Real Java EE applications (EJB, CDI, JMS, JSF, JAX-RS, multi-module Maven) go through their own rules (T14 to T24); classes that still do not compile are moved to `manual/` with the reason.
 
 ## Run it (Windows, macOS or Linux, 8 GB RAM, no GPU)
 
@@ -41,8 +41,16 @@ python scripts/batch_eval.py --seeds 0-49 --difficulty hard --pmd --scanners    
 python scripts/batch_eval.py --seeds 0-49 --difficulty hard --ablate all        # the M1 analyzer, for comparison
 python scripts/make_dataset.py --count 50 --size medium [--difficulty hard]     # dataset + manifest.json (FR-G13, FR-G15)
 python scripts/release_check.py workspace/dataset --jobs 4         # FR-G14 release gate (needs Maven)
+python cli.py migrate workspace/real/daytrader7 --maven --sandbox docker        # a real Java EE application
+python scripts/real_eval.py workspace/real/daytrader7 --labels codebridge/evaluation/labels/daytrader7_dead_code.csv --resolve
+python scripts/realism.py --seeds 0-59              # KS distances, generated vs DayTrader
+python scripts/ablation.py --seeds 0,11,12,40,41 --sandbox local   # baselines and ablations (several hours)
+python scripts/gate_study.py prepare|status|report  # gate study (sheet for reviewers: docs/gate_study.md)
+python scripts/report_figures.py                    # every result as CSV and charts -> workspace/results/report
 python -m pytest -q tests
 ```
+
+The app's **Experiments** tab shows the same results (dataset scores, baselines, ablations, real code, realism) once the scripts above have run.
 
 ### Optional tools: PMD, OSV-Scanner, Semgrep
 
@@ -62,9 +70,53 @@ OSV-Scanner sends the dependency coordinates (group, artifact, version) to api.o
 
 Migration jobs are checkpointed to `workspace/checkpoints.sqlite` after every step, so a job waiting at a gate survives a restart of the UI or CLI.
 
+### Optional: our own model (CodeT5+ 220M)
+
+The pipeline tries the team's fine-tuned model first when `models/codebridge-codet5p-220m` exists and the packages in `training/requirements.txt` are installed; otherwise it uses the rules. The model never sees a whole class: it migrates the class header and each method that uses a legacy API (servlet, Struts, JAX-RS, JDBC connection), and the pieces are put back together. A class drafted by the model is kept only if it parses and, when Maven with JDK 17+ is available, compiles; otherwise the rules' version is used, and MIGRATION.md reports the fallback rate. It runs on the CPU (4 threads): the weights take 850 MB, the Python process with PyTorch about 1.6 GB, freed again before Maven runs. About 13 s per class. The model is not in the repository (446 MB): train it with the commands below (Kaggle needs a verified phone number for GPUs and internet) or copy `models/` from a team member.
+
+```bash
+pip install torch==2.9.1 --index-url https://download.pytorch.org/whl/cpu
+pip install transformers==4.57.6 kaggle==2.2.5 six && pip install --no-deps codebleu==0.8.0
+python training/export_pairs.py --seeds 0-149 --verify   # pairs from verified migrations -> training/data
+python training/kaggle_run.py all                        # upload, train, wait, download; keep the terminal open (~1.5 h)
+python training/kaggle_run.py upload                     # needs your Kaggle API token in ~/.kaggle (private dataset)
+python training/kaggle_run.py train                      # private GPU kernel on Kaggle (one T4)
+python training/kaggle_run.py status
+python training/kaggle_run.py log                        # the kernel's log, if it failed
+python training/kaggle_run.py download                   # -> models/codebridge-codet5p-220m
+python training/evaluate_model.py --units 300 --projects 3 --resume   # held-out domain (logistics) results
+```
+
 `make_dataset.py` re-seeds any project whose 5-gram Jaccard similarity to an earlier one is above 0.6 and writes `manifest.json` (seeds, sizes, LOC, SHA-256 per project, pairwise similarity). `release_check.py` releases a project only if `mvn package` passes with `--release 8`, every characterization test runs and passes, and our complexity equals lizard's on every method.
 
 ## What was verified
+
+Dec 25, 2026 (FR-T4: string-built SQL):
+
+- Rule T25 turns string-built queries (`"... = '" + x + "'"` on a `Statement`) into a `PreparedStatement` with bound parameters, on the rules' classes and the model's drafts alike (the model's units do not change).
+- `ablation.py --seeds 0,11,12,40,41 --configs full,rules_only`: 347/347 tests, 1,029/1,029 golden-master responses, 174/174 business rules. Code findings at Gate 2 went from 61 to 26 (CWE-89: 35 to 0). `pytest tests`: 109 passed.
+
+Dec 21, 2026 (milestones M5 and M6: real code and experiments):
+
+- DayTrader 7 (113 classes, 15,374 lines, EJB + web modules) through the whole pipeline in 302 s: 93 of 108 classes compile on Spring Boot 3.3.5, 35 of 45 tests pass on JDK 17 in Docker, 11 of 11 business rules kept. Dead code: 26 findings, all confirmed by hand labels (814 findings with the Java EE analysis switched off).
+- Realism against DayTrader (KS distance): 0.066 complexity per method, 0.165 fan-out, 0.195 lines per class, 0.268 methods per class.
+- Semgrep now scans projects under the git-ignored `workspace/` (`--no-git-ignore`); before this fix it scanned no files there.
+- Rules only, model only and ablations (no Risk agent, no retries, no Security agent) on 5 held-out logistics projects: every configuration passed 347/347 tests and 1,029/1,029 golden-master cases and kept 174/174 rules. Without the Risk agent 114 dead methods and 9 dead classes were migrated (+5.6% lines); without the Security agent 61 code findings went unreported; no run needed a retry.
+- `batch_eval.py --seeds 0-19` on easy and hard: every analysis still scores F1 = 1.0 with the Java EE analysis added. `pytest tests`: 107 passed.
+
+Dec 21, 2026 (milestone M4 finished: model trained and evaluated):
+
+- Trained on Kaggle (one T4, 78 minutes) on 11,433 pairs from banking, insurance and telecom.
+- Held-out logistics, which the model never saw: 300 of 300 units come out exactly like the rules' output (93.7% with plain greedy decoding; the decoder now enforces one `?` per INSERT column, the model's only systematic error). In 3 whole projects the model drafted 63 of 66 classes, all compiled, and `mvn test` passed; 13.2 s per class on the laptop CPU.
+- Full pipeline on logistics seed 40 (medium): model drafted 27/27 classes, 80/80 tests, golden master 264/264.
+- `pytest tests`: 93 passed.
+
+Dec 11, 2026 (milestone M4 code; training on Kaggle not yet run):
+
+- Pair export: 150 projects (5 domains, every size and level), every migration passed `mvn test`; 20,066 member-level pairs (11,433 train, 4,467 validation on healthcare, 4,166 test on logistics).
+- With a stand-in model that answers like the rules, the model path rebuilds every class exactly as the rules do; with an echo model, real Maven compilation sends the uncompilable classes back to the rules.
+- The CPU decoder gives the same tokens as greedy decoding; estimated 10 to 18 s per DAO or web class and about 4.3 minutes per medium project once trained.
+- Without a model the transformer's output is byte-identical to M3 (262 files). `pytest tests`: 91 passed.
 
 Dec 11, 2026 (generator 0.4.0, milestone M3: golden master, Docker sandbox, SQLite checkpoints):
 
@@ -101,7 +153,8 @@ Perfect scores on generated data are expected at this stage, because the analyse
 
 ## Not in the demo yet
 
-- The trained model (`training/` has the export, Kaggle training and evaluation scripts; not yet run).
+- The SCARF applications and an OpenRewrite baseline (not downloaded, owner's decision).
+- The gate study's reviews (the pack is ready: `scripts/gate_study.py prepare`).
 
 ## Layout
 
@@ -110,13 +163,19 @@ codebridge/generator/   domains.py (domain packs, CVE table), generate.py (spec,
                         golden.py (golden-master seed and HTTP cases), similarity.py (5-gram Jaccard)
 codebridge/analysis/    javaparse.py (tree-sitter ingestion), analyzers.py (call graph with interface dispatch
                         and reflection, dead code, smells, business rules, CVEs, risk), run.py
-codebridge/transform/   rule_based.py (rules T1 to T13), model_transformer.py (slot for the trained model)
+codebridge/transform/   rule_based.py (rules T1 to T13, T25), members.py (class -> header + methods for the model),
+                        model_transformer.py (our CodeT5+ model: unit drafts, parse and compile checks),
+                        real_code.py (real Java EE projects: rules T14 to T24, manual/, compile quarantine)
 codebridge/pipeline/    graph.py (LangGraph: 9 agents, 2 interrupt() gates, retry loop, SQLite checkpoints)
 codebridge/security/    scanners.py (OSV-Scanner, Semgrep, offline fallback), semgrep_rules.yml
 codebridge/sandbox/     runner.py (Docker or local JDK), docker/ (images), replay.py, routes.py, check.py
                         (golden master: record legacy, replay migrated, preservation rate)
-codebridge/evaluation/  score.py (precision, recall, F1, MAE against ground truth), pmd_baseline.py (PMD + CPD)
+codebridge/evaluation/  score.py (precision, recall, F1, MAE against ground truth), pmd_baseline.py (PMD + CPD),
+                        labels/ (hand labels for real projects)
 codebridge/tools.py     finds the optional external tools
-training/               export_pairs.py, train_codet5_kaggle.py, evaluate_model.py
+training/               export_pairs.py, train_codet5_kaggle.py, kaggle_run.py, evaluate_model.py
+scripts/                batch_eval.py, make_dataset.py, release_check.py, real_eval.py, realism.py, ablation.py,
+                        gate_study.py, report_figures.py
+docs/                   gate_study.md (one-page sheet for gate-study reviewers)
 app.py, cli.py          Streamlit UI and command line
 ```

@@ -187,10 +187,10 @@ Status: **Done** = in the 10 Dec demo, **Partial**, **Todo**.
 | FR-O2 | Checkpoint state after every node to SQLite, so a paused job survives a restart. | M | Done (M3: `workspace/checkpoints.sqlite`; `cli.py jobs` / `resume`) |
 | FR-O3 | Gate 1 pauses with `interrupt()` and shows the plan. Approve continues. Reject returns to the Planner with the reviewer's comment. | M | Done |
 | FR-O4 | Gate 2 pauses and shows diffs, security results and test results. Approve publishes. Reject returns to the Planner, then Gate 1 again. | M | Done |
-| FR-O5 | Record reviewer name, decision, comment and time spent at each gate. | M | Partial (no timing) |
+| FR-O5 | Record reviewer name, decision, comment and time spent at each gate. | M | Done (M5: each decision kept in `reviews` with the reviewer's seconds; shown in the app, MIGRATION.md and `scripts/gate_study.py report`) |
 | FR-O6 | Retry Transformation up to 3 times when sandbox tests fail, then continue to Gate 2 with the failures shown. | M | Done |
 | FR-O7 | Write nothing to the output folder until Gate 2 approves. | M | Done |
-| FR-O8 | Support a list of jobs and resuming any paused job from the UI. | S | Partial (M3: saved jobs per project in the migration tab, and `cli.py jobs`; a full job list is M5) |
+| FR-O8 | Support a list of jobs and resuming any paused job from the UI. | S | Done (M5: every saved job in the sidebar's job list, opened and resumed at its gate or mid-run; `cli.py jobs` / `resume`) |
 
 #### 3.1.4 Planning and transformation (FR-T)
 
@@ -199,11 +199,11 @@ Status: **Done** = in the 10 Dec demo, **Partial**, **Todo**.
 | FR-T1 | The Planner orders classes leaves first (model, util, dao, service, web), lowest risk first within a layer, and lists dead code to remove. | M | Done |
 | FR-T2 | The Planner honours reviewer comments of the form `keep <Class>` or `keep <Class.method>`. | M | Done |
 | FR-T3 | Rule-based transformer rules T1 to T13 (see README and `rule_based.py`): dead-code removal, servlet/Struts/JAX-RS to `@RestController`, request parameters to `@RequestParam`, PrintWriter to return value, constructor injection, DataSource injection, `@Service`/`@Repository`, Spring Boot 3 pom, JUnit 5, DataSource injection into controllers that run JDBC themselves (T12), interface-typed fields holding a non-bean implementation kept as plain fields (T13). | M | Done |
-| FR-T4 | Rewrite string-built SQL into PreparedStatement or JdbcTemplate with bound parameters. | S | Todo |
+| FR-T4 | Rewrite string-built SQL into PreparedStatement or JdbcTemplate with bound parameters. | S | Done (25 Dec: rule T25 in `rule_based.py`, on the rules' classes and the model's drafts alike. On the 5 held-out ablation projects the 35 CWE-89 findings in the migrated code went to 0, with all 347 tests and 1,029 golden-master cases still passing. Values concatenated without quotes are left alone and still reported) |
 | FR-T5 | Replace static mutable state with an injected, thread-safe bean. | C | Todo |
-| FR-T6 | Try the fine-tuned model first for each class. Accept the draft only if it parses with no syntax errors and compiles; otherwise use the rules. Log the fallback. | M | Partial (parse check only) |
+| FR-T6 | Try the fine-tuned model first for each class. Accept the draft only if it parses with no syntax errors and compiles; otherwise use the rules. Log the fallback. | M | Done (M4: web, service and DAO classes, migrated unit by unit (FR-M1); parse check per class, then `mvn compile` puts the rules back for drafts that do not compile; a retry after failed tests uses the rules only) |
 | FR-T7 | Produce a unified diff for every changed file. | M | Done |
-| FR-T8 | Handle real projects whose layout is not generated (no ground truth, unknown packages), at least for servlets, JDBC DAOs and services. | S | Todo |
+| FR-T8 | Handle real projects whose layout is not generated (no ground truth, unknown packages), at least for servlets, JDBC DAOs and services. | S | Done (M5: multi-module Java EE 7 projects; rules T14-T24 for servlets, EJBs, CDI, MDBs, JNDI, timers, WebSocket, JAX-RS; JSF and interceptors to `manual/`; classes that do not compile are moved to `manual/`. DayTrader 7: 93 of 108 classes compile) |
 
 #### 3.1.5 Security (FR-S)
 
@@ -229,28 +229,28 @@ Status: **Done** = in the 10 Dec demo, **Partial**, **Todo**.
 | ID | Requirement | Priority | Status |
 | --- | --- | --- | --- |
 | FR-D1 | Write MIGRATION.md: plan revision, approvers, counts, rules, transformation log, open security items, endpoint changes. | M | Done |
-| FR-D2 | Include test and CVE results and the model fallback rate. | M | Partial |
+| FR-D2 | Include test and CVE results and the model fallback rate. | M | Done (M4: classes drafted, fallback rate with reasons, compile check; also at Gate 2) |
 
 #### 3.1.8 Evaluation (FR-E)
 
 | ID | Requirement | Priority | Status |
 | --- | --- | --- | --- |
 | FR-E1 | Score analysis against ground truth: CC exact match and MAE; dead methods, dead branches, smells, rules and CVEs as P, R and F1. | M | Done |
-| FR-E2 | Baselines: lizard (CC), no-callers check (dead code), PMD (smells), OpenRewrite Spring Boot 3 recipes (migration), rules only, model only. | M | Partial (3 of 6: PMD + CPD added) |
-| FR-E3 | Ablations: remove the Risk agent, test-feedback retries, Security agent, or model; measure the effect. | M | Todo |
-| FR-E4 | Realism: Kolmogorov-Smirnov distance between generated and real projects on LOC per class, methods per class, CC per method, fan-out. | M | Todo |
-| FR-E5 | Diversity: mean and max pairwise 5-gram Jaccard over the dataset. | M | Partial (in manifest.json; not yet in the report) |
-| FR-E6 | Real code: run the pipeline on DayTrader 7 and at least 2 SCARF whole applications. Report compile rate, test pass rate, CVE change, and hand-labelled precision of 30 dead-code findings. | M | Todo |
-| FR-E7 | Gate study: at least 10 migrations reviewed by real reviewers. Report first-time approval rate and minutes per review. | M | Todo |
-| FR-E8 | Export all results as CSV and charts for the report. | S | Todo |
+| FR-E2 | Baselines: lizard (CC), no-callers check (dead code), PMD (smells), OpenRewrite Spring Boot 3 recipes (migration), rules only, model only. | M | Partial (5 of 6: lizard, no-callers, PMD + CPD; M6 added rules only and model only, `scripts/ablation.py`, 5 held-out projects: same code, all tests and golden-master cases pass. OpenRewrite was not downloaded, owner's decision) |
+| FR-E3 | Ablations: remove the Risk agent, test-feedback retries, Security agent, or model; measure the effect. | M | Done (M6: `scripts/ablation.py`, 5 held-out logistics projects x 6 configurations: every configuration passed 347/347 tests and 1,029/1,029 golden-master cases. Without the Risk agent 114 dead methods and 9 dead classes are migrated (+5.6% lines); without the Security agent 61 code findings go unreported; no run needed a retry; without the model the code is identical) |
+| FR-E4 | Realism: Kolmogorov-Smirnov distance between generated and real projects on LOC per class, methods per class, CC per method, fan-out. | M | Done (M6: `scripts/realism.py`, 60 generated projects vs DayTrader 7: KS D 0.195 LOC/class, 0.268 methods/class, 0.066 CC/method, 0.165 fan-out) |
+| FR-E5 | Diversity: mean and max pairwise 5-gram Jaccard over the dataset. | M | Done (manifest.json; table and histogram from `scripts/report_figures.py`) |
+| FR-E6 | Real code: run the pipeline on DayTrader 7 and at least 2 SCARF whole applications. Report compile rate, test pass rate, CVE change, and hand-labelled precision of 30 dead-code findings. | M | Partial (M5: DayTrader 7 done, `scripts/real_eval.py`; the SCARF applications were not downloaded (owner's decision), and DayTrader has only 28 findings to label, all labelled) |
+| FR-E7 | Gate study: at least 10 migrations reviewed by real reviewers. Report first-time approval rate and minutes per review. | M | Partial (M6: study pack ready: `scripts/gate_study.py`, `codebridge/docs/gate_study.md`; reviews pending) |
+| FR-E8 | Export all results as CSV and charts for the report. | S | Done (M6: `scripts/report_figures.py` -> `workspace/results/report`) |
 
 #### 3.1.9 Model (FR-M)
 
 | ID | Requirement | Priority | Status |
 | --- | --- | --- | --- |
-| FR-M1 | Export class-level legacy → Spring pairs from verified migrations, with behaviour-preserving noise. Split by domain (train: banking, insurance; validation: healthcare; test: logistics). | M | Partial (export script done) |
-| FR-M2 | Fine-tune CodeT5+ 220M on Kaggle. Save the checkpoint and training log. | M | Todo |
-| FR-M3 | Evaluate on the held-out domain: parse rate, compile rate, exact match, CodeBLEU, CPU seconds per class. | M | Partial (script done) |
+| FR-M1 | Export member-level legacy → Spring pairs (the class header, and each method that uses a legacy API) from verified migrations, with behaviour-preserving noise. Split by domain (train: banking, insurance, telecom; validation: healthcare; test: logistics); all three difficulty levels mixed. | M | Done (M4: `training/export_pairs.py`; class-level pairs did not fit: every DAO class and most web classes are over CodeT5+'s 1,024 tokens) |
+| FR-M2 | Fine-tune CodeT5+ 220M on Kaggle. Save the checkpoint and training log. | M | Done (M4: 11,433 training pairs, 3 epochs on one T4 in 78 minutes; best checkpoint by healthcare eval loss saved with `train_log.json` and `run.json` in `models/codebridge-codet5p-220m`) |
+| FR-M3 | Evaluate on the held-out domain: parse rate, compile rate, exact match, CodeBLEU, CPU seconds per class. | M | Done (M4, logistics: 300 units 100% exact and parsing, CodeBLEU 1.0 (plain greedy 93.7%; the decoder enforces one `?` per INSERT column); 3 projects: 63 of 66 classes drafted, all compile, `mvn test` passes, 13.2 s per class; see handoff section 0) |
 | FR-M4 | Stretch: LoRA on Qwen2.5-Coder-0.5B, quantised to 4-bit GGUF, run with llama.cpp; compare with CodeT5+. | C | Todo |
 
 #### 3.1.10 User interfaces (FR-U)
@@ -260,7 +260,7 @@ Status: **Done** = in the 10 Dec demo, **Partial**, **Todo**.
 | FR-U1 | Streamlit app with three views: generated project (files and ground truth), analysis vs ground truth, migration pipeline with both gates. | M | Done |
 | FR-U2 | CLI with `generate`, `analyze`, `migrate`, plus a batch evaluation script. | M | Done |
 | FR-U3 | Download of the migrated project as a zip. | M | Done |
-| FR-U4 | Experiment dashboard showing dataset-level scores, baselines and ablations. | S | Todo |
+| FR-U4 | Experiment dashboard showing dataset-level scores, baselines and ablations. | S | Done (M6: Experiments tab in the app) |
 
 ### 3.2 External interface requirements
 
@@ -285,7 +285,7 @@ Status: **Done** = in the 10 Dec demo, **Partial**, **Todo**.
 - **Correctness:** every released project passes FR-G14. Unit tests cover every analyser.
 - **Maintainability:** new domains are data-only (`domains.py`). New transformation rules are separate functions with their own tests.
 - **Portability:** pure Python plus optional Java tooling; runs on Windows, macOS and Linux.
-- **Transparency:** every changed line can be traced to a rule id (T1 to T13) or a model draft in the transformation log.
+- **Transparency:** every changed line can be traced to a rule id (T1 to T24) or a model draft in the transformation log.
 - **Safety:** no generated code is written to the output until Gate 2 approves.
 
 ### 3.5 Design constraints
@@ -365,7 +365,7 @@ Acceptance: all M requirements are Done, and the final report contains the resul
 | risk | Risk & Dead-Code | Dead code, smells, ranking, CC |
 | plan | Planner | Ordered steps, removals, kept items, revision |
 | gate1 / gate2 | Gates | approved, reviewer, comment (to add: seconds spent) |
-| transform | Transformation | Log, diffs, file map, model stats |
+| transform | Transformation | Log, diffs, file map, engine, model stats (classes drafted, fallbacks by reason, units, seconds, compile check) |
 | security | Security Scan | CVEs and findings before and after |
 | tests | Test Gen + Sandbox | Rule preservation, test counts, Maven result, golden master (rate, mismatches, URL map) |
 | docs | Documentation | MIGRATION.md text |

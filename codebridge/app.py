@@ -1,5 +1,6 @@
 """CodeBridge demo UI.   Run:  streamlit run app.py"""
 import json
+import time
 from pathlib import Path
 
 import pandas as pd
@@ -9,7 +10,7 @@ from codebridge.analysis.run import analyze
 from codebridge.evaluation.score import score
 from codebridge.generator.domains import DOMAINS
 from codebridge.generator.generate import DEFAULT_DIFFICULTY, DEFAULT_SIZE, DIFFICULTIES, SIZES, generate
-from codebridge.pipeline.graph import (Command, build_graph, job_config, job_result, job_status, list_jobs,
+from codebridge.pipeline.graph import (Command, build_graph, job_config, job_result, list_jobs,
                                        pending_interrupt)
 from codebridge.sandbox.check import summary as golden_summary
 
@@ -22,6 +23,25 @@ ss = st.session_state
 def get_graph():
     """One graph for all sessions, checkpointed to workspace/checkpoints.sqlite (jobs survive a restart)."""
     return build_graph()
+
+def open_job(job: dict):
+    """Open any saved job (FR-O8): its project, its state, and a job stopped mid-run continues."""
+    gt_file = Path(job["project_dir"], "ground_truth.json")
+    if not gt_file.exists():
+        st.sidebar.warning(f"{job['project']} has no ground truth (a real project): continue it with "
+                           f"`python cli.py resume {job['thread_id']}`.")
+        return
+    graph = get_graph()
+    for k in ("analysis", "score"):
+        ss.pop(k, None)
+    ss.project, ss.gt = job["project_dir"], json.loads(gt_file.read_text())
+    ss.job = job_config(job["thread_id"])
+    with st.spinner("Loading job..."):
+        ss.result = job_result(graph, ss.job)
+        if pending_interrupt(ss.result) is None and job["next"]:
+            ss.result = graph.invoke(None, ss.job)   # stopped mid-run: continue from the last saved step
+    st.rerun()
+
 
 st.title("CodeBridge")
 st.caption("Zero-LLM legacy Java EE generator with ground truth, plus a 9-agent LangGraph pipeline "
@@ -51,16 +71,65 @@ with st.sidebar:
             for k in ("analysis", "score", "job", "result"):
                 ss.pop(k, None)
     st.divider()
+    st.header("2. Migration jobs")
+    jobs = list_jobs(get_graph())
+    if jobs:
+        st.dataframe(pd.DataFrame([{"project": j["project"], "status": j["status"], "updated": j["updated"][:16],
+                                    "job": j["thread_id"][:8]} for j in jobs]), hide_index=True, height=180)
+        label = {f"{j['project']} | {j['status']} | {j['thread_id'][:8]}": j for j in jobs}
+        pick_job = st.selectbox("Job", list(label))
+        if st.button("Open job", width="stretch"):
+            open_job(label[pick_job])
+    else:
+        st.caption("No saved jobs yet. Start one in the Migration pipeline tab.")
+    st.divider()
     st.markdown("**No LLM API is used anywhere.** The transformation slot accepts the team's own fine-tuned "
                 "model; without one, the rule-based transformer runs.")
 
+# ---------------------------------------------------------------------------- experiments (FR-U4)
+REPORT = WS / "results" / "report"
+EXPERIMENTS = [  # (table, figures, title, how to produce it)
+    ("analysis_scores.csv", ["fig_dead_code_f1.png", "fig_rule_recall_by_form.png"],
+     "Analysis vs ground truth, baselines and the M1 analyzer (FR-E1, FR-E2)",
+     "python scripts/batch_eval.py --seeds 0-19 --difficulty hard --json workspace/results/batch-hard.json"),
+    ("ablation_summary.csv", ["fig_ablation_golden_master.png"],
+     "Baselines (rules only, model only) and ablations (FR-E2, FR-E3)", "python scripts/ablation.py"),
+    ("realism.csv", ["fig_realism_ecdf.png"], "Realism: generated vs DayTrader 7 (FR-E4)",
+     "python scripts/realism.py --seeds 0-59"),
+    ("diversity.csv", ["fig_diversity.png"], "Dataset diversity (FR-E5)", "python scripts/make_dataset.py"),
+    ("real-daytrader7.csv", ["fig_real-daytrader7_dead_code.png"], "Real code: DayTrader 7 (FR-E6)",
+     "python scripts/real_eval.py workspace/real/daytrader7 --labels ... --resolve"),
+    ("gate_study_summary.csv", [], "Gate study (FR-E7)", "python scripts/gate_study.py report"),
+    ("model_eval.csv", [], "Fine-tuned model on the held-out domain (FR-M3)", "python training/evaluate_model.py"),
+]
+
+
+def experiments_view():
+    st.caption(f"Dataset-level results from `{REPORT}` (written by `python scripts/report_figures.py`).")
+    if not REPORT.exists():
+        st.info("No results yet: run the experiment scripts, then `python scripts/report_figures.py`.")
+    for table, figs, title, how in EXPERIMENTS:
+        st.subheader(title)
+        if (REPORT / table).exists():
+            st.dataframe(pd.read_csv(REPORT / table), width="stretch", hide_index=True)
+            for f in figs:
+                if (REPORT / f).exists():
+                    st.image(str(REPORT / f), width=760)
+        else:
+            st.caption(f"Not run yet: `{how}`")
+
+
 if "project" not in ss:
-    st.info("Pick a seed and press **Generate** in the sidebar to start.")
+    tab_start, tab_exp0 = st.tabs(["Start", "Experiments"])
+    tab_start.info("Pick a seed and press **Generate** in the sidebar to start, or open a saved job.")
+    with tab_exp0:
+        experiments_view()
     st.stop()
 
 proj, gt = Path(ss.project), ss.gt
 m = gt["meta"]
-tab_gen, tab_an, tab_mig = st.tabs(["Generated project", "Analysis vs ground truth", "Migration pipeline"])
+tab_gen, tab_an, tab_mig, tab_exp = st.tabs(["Generated project", "Analysis vs ground truth", "Migration pipeline",
+                                             "Experiments"])
 
 # ---------------------------------------------------------------------------- generated project
 with tab_gen:
@@ -153,29 +222,22 @@ with tab_mig:
                                       "staging_dir": str((WS / "staging" / name).resolve()),
                                       "output_dir": str((WS / "migrated" / name).resolve()),
                                       "meta": m, "run_maven": run_mvn, "run_sandbox": sandbox, "events": []}, ss.job)
-    saved = [j for j in list_jobs(graph) if j["project_dir"] == str(proj.resolve())]
-    if saved:
-        with st.expander(f"Saved jobs for this project ({len(saved)})"):
-            label = {f"{j['updated'][:19]}  {j['status']}  ({j['thread_id'][:8]})": j for j in saved}
-            pick = st.selectbox("Job", list(label))
-            if st.button("Open job"):
-                ss.job = job_config(label[pick]["thread_id"])
-                st_ = job_status(graph, ss.job)
-                with st.spinner("Loading job..."):
-                    ss.result = job_result(graph, ss.job)
-                    if pending_interrupt(ss.result) is None and st_["next"]:
-                        ss.result = graph.invoke(None, ss.job)   # stopped mid-run: continue
-                st.rerun()
+    st.caption("Saved jobs, including those waiting at a gate, are listed in the sidebar (Migration jobs).")
     if "result" in ss:
         res = ss.result
         payload = pending_interrupt(res)
         with st.expander("Agent log", expanded=True):
             st.dataframe(pd.DataFrame(res.get("events", [])), width="stretch", hide_index=True)
 
+        # FR-O5: the reviewer's time runs from the first time this gate is shown in this session
+        gate_key = (ss.job["configurable"]["thread_id"], payload["gate"] if payload else 0, len(res.get("events", [])))
+        shown_at = ss.setdefault("gate_shown", {}).setdefault(gate_key, time.time()) if payload else None
+
         def resume(approved, who, comment):
+            seconds = round(time.time() - shown_at, 1)
             with st.spinner("Agents running..."):
                 ss.result = graph.invoke(Command(resume={"approved": approved, "reviewer": who or "reviewer",
-                                                         "comment": comment}), ss.job)
+                                                         "comment": comment, "seconds": seconds}), ss.job)
             st.rerun()
 
         if payload and payload["gate"] == 1:
@@ -185,8 +247,9 @@ with tab_mig:
             st.dataframe(pd.DataFrame(p["steps"]), width="stretch", hide_index=True)
             st.write(f"Dead code to remove: {len(p['remove_dead_classes'])} classes, "
                      f"{len(p['remove_dead_methods'])} methods, {len(p['remove_dead_branches'])} branches.")
-            st.dataframe(pd.DataFrame(p["remove_dead_methods"])[["class", "method", "reason"]],
-                         width="stretch", hide_index=True)
+            if p["remove_dead_methods"]:
+                st.dataframe(pd.DataFrame(p["remove_dead_methods"])[["class", "method", "reason"]],
+                             width="stretch", hide_index=True)
             who = st.text_input("Reviewer name", key="g1who")
             comment = st.text_input("Comment (to keep something, write e.g. `keep LegacyHelper.padLeft`)", key="g1c")
             c1, c2 = st.columns(2)
@@ -204,6 +267,8 @@ with tab_mig:
             c[2].metric("Business rules preserved", f"{t['rules_after']}/{t['rules_before']}")
             c[3].metric("Sandbox tests", t["maven"] if "tests_run" not in t
                         else f"{t['tests_run'] - t['tests_failed']}/{t['tests_run']} pass")
+            if payload.get("engine"):
+                st.caption(f"Engine: {payload['engine']}")
             st.caption(f"Scanners: {sec.get('scanner', 'offline')}" + (
                 f". Not checked (version managed by the parent POM): {', '.join(sec['unchecked_after'])}"
                 if sec.get("unchecked_after") else ""))
@@ -235,4 +300,10 @@ with tab_mig:
             st.download_button("Download migrated Spring Boot project (.zip)",
                                Path(res["published"]["zip"]).read_bytes(),
                                file_name=Path(res["published"]["zip"]).name)
+            if res.get("reviews"):
+                st.caption("Gate decisions (FR-O5)")
+                st.dataframe(pd.DataFrame(res["reviews"]), width="stretch", hide_index=True)
             st.markdown(res["docs"]["markdown"])
+
+with tab_exp:
+    experiments_view()

@@ -1,8 +1,11 @@
 """Rule-based legacy -> Spring Boot 3 transformer (the deterministic fallback).
 
-The Code Transformation agent calls `transform_project`. For each class it
-first asks the trained model (if one is installed, see model_transformer.py)
-and falls back to these rules when the model's output does not parse.
+The Code Transformation agent calls `transform_project`. For each web, service
+and DAO class it first asks the trained model (if one is installed, see
+model_transformer.py, which works on the class header and methods separately)
+and falls back to these rules when the model's draft does not parse. The
+pipeline then compiles the project and puts the rules' version back for any
+model-drafted class that does not compile (model_transformer.compile_check).
 
 Rules applied (each one is logged so the reviewer sees why a line changed):
   T1  remove dead methods / dead branches / dead classes approved at Gate 1
@@ -18,6 +21,11 @@ Rules applied (each one is logged so the reviewer sees why a line changed):
   T11 JUnit 4 characterization tests   -> JUnit 5
   T12 JDBC inside a servlet/action     -> DataSource injected into the controller
   T13 Iface f = new Impl() in a web class -> kept as a plain field (Impl is not a Spring bean)
+  T25 Statement + "... '" + x + "'" query -> PreparedStatement with bound parameters (FR-T4)
+
+T25 runs after the engine is chosen, on the rules' class and on the model's draft alike, so it is not
+part of the model's units: `transform_project(..., bind_sql=False)` gives the output the model was
+trained on (training/export_pairs.py uses it).
 """
 from __future__ import annotations
 
@@ -27,6 +35,7 @@ import shutil
 from pathlib import Path
 
 from ..analysis.javaparse import _PARSER, txt, walk
+from .members import MODEL_LAYERS, class_name
 
 SPRING_BOOT_VERSION = "3.3.5"
 
@@ -283,6 +292,122 @@ def to_repository(text, cls, log):
     return text
 
 
+_CONCAT_QUERY = re.compile(
+    r"^(?P<ind>[ \t]*)Statement (?P<st>\w+) = (?P<conn>[\w.]+)\.createStatement\(\);\n"
+    r"(?P<ind2>[ \t]*)(?P<lhs>[^\n;]*?)(?P=st)\.(?P<op>executeQuery|executeUpdate|execute)\((?P<arg>[^\n]*)\);[ \t]*$",
+    re.M)
+
+
+def _concat_parts(expr: str) -> list[tuple[str, str]] | None:
+    """`"a '" + x + "'"` -> [("lit", "a '"), ("expr", "x"), ("lit", "'")]; None if it is not a plain
+    concatenation of string literals and expressions."""
+    parts, i, n = [], 0, len(expr)
+    while True:
+        while i < n and expr[i] in " \t":
+            i += 1
+        if i >= n:
+            return None
+        if expr[i] == '"':
+            j = i + 1
+            while j < n and expr[j] != '"':
+                j += 2 if expr[j] == "\\" else 1
+            if j >= n:
+                return None
+            parts.append(("lit", expr[i + 1:j]))
+            i = j + 1
+        else:
+            j, depth = i, 0
+            while j < n and not (depth == 0 and expr[j] == "+"):
+                if expr[j] in "\"'":
+                    return None
+                depth += {"(": 1, ")": -1}.get(expr[j], 0)
+                j += 1
+            if depth or not expr[i:j].strip():
+                return None
+            parts.append(("expr", expr[i:j].strip()))
+            i = j
+        while i < n and expr[i] in " \t":
+            i += 1
+        if i >= n:
+            return parts
+        if expr[i] != "+":
+            return None
+        i += 1
+
+
+def _bound_query(arg: str) -> tuple[str, list[str]] | None:
+    """The SQL with `?` for every quoted value, and the bound expressions; None if any value is not
+    written as '" + value + "' (an unquoted value may be a number, a column or SQL text: left alone)."""
+    parts = _concat_parts(arg)
+    if not parts or not any(k == "expr" for k, _ in parts):
+        return None
+    sql, binds, strip_next = "", [], False
+    for idx, (kind, val) in enumerate(parts):
+        if kind == "lit":
+            if strip_next:
+                if not val.startswith("'"):
+                    return None
+                val, strip_next = val[1:], False
+            sql += val
+            continue
+        nxt = parts[idx + 1] if idx + 1 < len(parts) else None
+        if not sql.endswith("'") or nxt is None or nxt[0] != "lit" or not nxt[1].startswith("'"):
+            return None
+        sql, strip_next = sql[:-1] + "?", True
+        binds.append(val)
+    return sql, binds
+
+
+def bind_sql_parameters(text: str, cls: str, log: list) -> str:
+    """T25 (FR-T4): a Statement whose query is built by concatenating quoted values becomes a
+    PreparedStatement with one bound parameter per value. Only when the statement is used once in its
+    method (the line right after it is created)."""
+    data = text.encode()
+    root = _PARSER.parse(data).root_node
+    kinds = ("method_declaration", "constructor_declaration")
+
+    def nested(m):
+        a = m.parent
+        while a is not None and a.type not in kinds:
+            a = a.parent
+        return a is not None
+
+    methods = [m for m in walk(root) if m.type in kinds and not nested(m)]
+    count = 0
+    for m in sorted(methods, key=lambda m: m.start_byte, reverse=True):
+        body = data[m.start_byte:m.end_byte].decode()
+
+        def fix(mt):
+            nonlocal count
+            st = mt["st"]
+            if len(re.findall(rf"\b{st}\b", body)) != 2:   # declared and used once
+                return mt.group(0)
+            bound = _bound_query(mt["arg"])
+            if bound is None:
+                return mt.group(0)
+            sql, binds = bound
+            count += 1
+            lines = [f'{mt["ind"]}PreparedStatement {st} = {mt["conn"]}.prepareStatement("{sql}");']
+            lines += [f'{mt["ind"]}{st}.setString({i}, {b});' for i, b in enumerate(binds, 1)]
+            lines.append(f'{mt["ind2"]}{mt["lhs"]}{st}.{mt["op"]}();')
+            return "\n".join(lines)
+
+        new = _CONCAT_QUERY.sub(fix, body)
+        if new != body:
+            data = data[:m.start_byte] + new.encode() + data[m.end_byte:]
+    if not count:
+        return text
+    text = data.decode()
+    if "import java.sql.PreparedStatement;" not in text:
+        text = re.sub(r"^(package [^;]+;\n)", "\\1\nimport java.sql.PreparedStatement;", text, count=1, flags=re.M)
+    rest = re.sub(r"^import [^\n]*\n", "", text, flags=re.M)
+    if not re.search(r"(?<![\w.])Statement\b", rest):
+        text = text.replace("import java.sql.Statement;\n", "")
+    log.append(f"{cls}: T25 {count} string-built SQL quer{'y' if count == 1 else 'ies'} -> PreparedStatement "
+               f"with bound parameters")
+    return text
+
+
 def _clean(s):
     return re.sub(r"\n{3,}", "\n\n", s)
 
@@ -350,8 +475,23 @@ def spring_pom(meta, legacy_pom):
 # ----------------------------------------------------------------------------
 # project transform
 # ----------------------------------------------------------------------------
+def apply_rules(layer, text, cls, pkg, e, project_classes, log) -> tuple[str, str]:
+    """The rules for one class (after T1): returns (new class name, new text)."""
+    if layer == "web":
+        if e["web_style"] == "jaxrs":
+            return to_controller_from_jaxrs(text, f"{pkg}.web", cls, project_classes, log)
+        return to_controller_from_servlet_or_action(text, f"{pkg}.web", cls, e["path"], e["web_style"],
+                                                    project_classes, log)
+    if layer == "service":
+        log.append(f"{cls}: T9 @Service")
+        return cls, annotate_class(text, "@Service", "import org.springframework.stereotype.Service;\n")
+    if layer == "dao":
+        return cls, to_repository(text, cls, log)
+    return cls, text
+
+
 def transform_project(legacy_dir, out_dir, analysis: dict, meta: dict, approved_dead: bool = True,
-                      model=None) -> dict:
+                      model=None, strict: bool = True, bind_sql: bool = True) -> dict:
     legacy_dir, out_dir = Path(legacy_dir), Path(out_dir)
     if out_dir.exists():
         shutil.rmtree(out_dir)
@@ -359,7 +499,9 @@ def transform_project(legacy_dir, out_dir, analysis: dict, meta: dict, approved_
     pkg_path = pkg.replace(".", "/")
     project_classes = {c["name"] for c in analysis["classes"]}
     styles = {e["name"]: e for e in meta["entities"]}
-    log, diffs, file_map, model_stats = [], [], {}, {"model_used": 0, "fallback": 0}
+    log, diffs, file_map = [], [], {}
+    model_stats = {"model_used": 0, "fallback": 0, "reasons": {}, "units": 0, "seconds": 0.0}
+    inputs, fallbacks = {}, {}
 
     dead_cls = {d["class"] for d in analysis["dead_code"]["dead_classes"]} if approved_dead else set()
     spans_by_file = {}
@@ -383,30 +525,41 @@ def transform_project(legacy_dir, out_dir, analysis: dict, meta: dict, approved_
             log.append(f"{cls}: T1 removed {len(spans_by_file[rel])} dead method(s)/branch(es)")
         sub = rel.split(pkg_path + "/", 1)[1]
         layer = sub.split("/")[0]
-        new_name = cls
-        drafted = None
-        if model is not None:
-            drafted = model.try_transform(layer, text)
-            model_stats["model_used" if drafted else "fallback"] += 1
-        if drafted:
-            text = drafted
-        elif layer == "web":
-            ent = re.sub(r"(Servlet|Action|Resource)$", "", cls)
-            e = styles.get(ent, {"web_style": "servlet", "path": ent.lower()})
-            if e["web_style"] == "jaxrs":
-                new_name, text = to_controller_from_jaxrs(text, f"{pkg}.web", cls, project_classes, log)
+        inputs[rel] = text
+        ent = re.sub(r"(Servlet|Action|Resource)$", "", cls)
+        e = styles.get(ent, {"web_style": "servlet", "path": ent.lower()})
+        rule_log = []
+        new_name, text = apply_rules(layer, text, cls, pkg, e, project_classes, rule_log)
+        text = _clean(text)
+        if bind_sql:
+            text = bind_sql_parameters(text, cls, rule_log)
+        if model is not None and layer in MODEL_LAYERS:
+            path = e["path"] if layer == "web" and e["web_style"] != "jaxrs" else None
+            draft, info = model.migrate_class(layer, inputs[rel], path=path, strict=strict)
+            if not strict and info.get("reason"):       # model only: kept anyway, counted as not clean
+                model_stats["reasons"][info["reason"]] = model_stats["reasons"].get(info["reason"], 0) + 1
+            model_stats["units"] += info.get("units", 0)
+            model_stats["seconds"] = round(model_stats["seconds"] + info.get("seconds", 0.0), 2)
+            draft_rel = rel.rsplit("/", 1)[0] + f"/{class_name(draft)}.java" if draft else None
+            if draft and draft_rel in file_map.values():
+                draft, info["reason"] = None, "class name clash"
+            if draft:
+                model_stats["model_used"] += 1
+                fallbacks[draft_rel] = {"legacy": rel, "rule_rel": rel.rsplit("/", 1)[0] + f"/{new_name}.java",
+                                        "text": text, "log": rule_log}
+                new_name, text = class_name(draft), _clean(draft)
+                rule_log = [f"{cls}: drafted by the model ({info.get('units', 0)} units), parses"]
+                if bind_sql:
+                    text = bind_sql_parameters(text, cls, rule_log)
             else:
-                new_name, text = to_controller_from_servlet_or_action(text, f"{pkg}.web", cls, e["path"],
-                                                                      e["web_style"], project_classes, log)
-        elif layer == "service":
-            text = annotate_class(text, "@Service", "import org.springframework.stereotype.Service;\n")
-            log.append(f"{cls}: T9 @Service")
-        elif layer == "dao":
-            text = to_repository(text, cls, log)
+                model_stats["fallback"] += 1
+                why = info.get("reason", "rejected")
+                model_stats["reasons"][why] = model_stats["reasons"].get(why, 0) + 1
+                rule_log.insert(0, f"{cls}: model draft rejected ({why}), rules used")
+        log += rule_log
         new_rel = rel.rsplit("/", 1)[0] + f"/{new_name}.java"
         p = out_dir / new_rel
         p.parent.mkdir(parents=True, exist_ok=True)
-        text = _clean(text)
         p.write_text(text)
         file_map[rel] = new_rel
         if text != src:
@@ -459,4 +612,8 @@ class ApplicationContextTest {{
     }}
 }}
 """)
-    return {"log": log, "diffs": diffs, "file_map": file_map, "model": model_stats}
+    # inputs: each class after T1, as the model sees it (used by training/export_pairs.py).
+    # fallbacks: the rules' version of each model-drafted class, for the compile check. Neither is
+    # JSON state: the pipeline keeps only log, diffs, file_map and model.
+    return {"log": log, "diffs": diffs, "file_map": file_map, "model": model_stats, "inputs": inputs,
+            "fallbacks": fallbacks}

@@ -111,6 +111,9 @@ class ProjectModel:
     pom: dict = field(default_factory=dict)
     web_entry_classes: list = field(default_factory=list)
     struts_actions: list = field(default_factory=list)
+    modules: list = field(default_factory=list)          # module folders of a multi-module project ("" = root)
+    views: dict = field(default_factory=dict)            # rel path -> text of JSP / JSF / tag files (real projects)
+    declared_classes: list = field(default_factory=list)  # classes named in web.xml, faces-config, beans.xml, ...
 
     def all_methods(self):
         for c in self.classes.values():
@@ -160,7 +163,8 @@ def parse_file(path: Path, rel: str) -> list[ClassInfo]:
         ci = ClassInfo(name=name, file=rel, package=pkg, start=cnode.start_point[0] + 1,
                        end=cnode.end_point[0] + 1,
                        superclass=base_type(txt(sc).replace("extends", "")) if sc is not None else None,
-                       interfaces=[base_type(txt(t)) for t in walk(itf) if t.type == "type_identifier"] if itf else [],
+                       interfaces=[base_type(txt(t)) for tl in itf.named_children if tl.type == "type_list"
+                                   for t in tl.named_children] if itf else [],
                        annotations=_annotations(_modifiers(cnode)), fields={}, field_mods={}, field_values={},
                        field_nodes={}, init_calls=[], init_news=[], methods=[], node=cnode)
         body = cnode.child_by_field_name("body")
@@ -234,21 +238,74 @@ def parse_pom(path: Path) -> dict:
             "packaging": root.findtext("packaging") or "jar"}
 
 
+VIEW_SUFFIXES = (".jsp", ".jspf", ".jspx", ".xhtml", ".tag")
+DESCRIPTOR_TAGS = ("listener-class", "filter-class", "managed-bean-class", "converter-class", "validator-class",
+                   "class", "phase-listener", "el-resolver", "action-listener")
+
+
+def modules(root: Path) -> list[str]:
+    """Folders holding a Maven module's sources: the root for a generated project, every module with
+    src/main/java for a multi-module real project (FR-T8)."""
+    if (root / "src/main/java").is_dir():
+        return [""]
+    found = [p.parents[2].relative_to(root).as_posix() for p in root.rglob("src/main/java")
+             if p.is_dir() and "target" not in p.parts]
+    return sorted(found)
+
+
+def _merge_poms(root: Path, mods: list[str]) -> dict:
+    pom = parse_pom(root / "pom.xml")
+    if mods == [""]:
+        return pom
+    seen = {(d["groupId"], d["artifactId"]): d for d in pom.get("dependencies", [])}
+    for m in mods:
+        sub = parse_pom(root / m / "pom.xml")
+        pom["java_version"] = pom.get("java_version") or sub.get("java_version")
+        for d in sub.get("dependencies", []):
+            k = (d["groupId"], d["artifactId"])
+            if k not in seen or (d["version"] and not seen[k]["version"]):
+                seen[k] = d
+    pom["dependencies"] = list(seen.values())
+    return pom
+
+
 def ingest(project_dir: str | Path) -> ProjectModel:
     root = Path(project_dir)
+    mods = modules(root)
     classes, sources = {}, {}
-    for p in sorted((root / "src/main/java").rglob("*.java")):
-        rel = p.relative_to(root).as_posix()
-        sources[rel] = p.read_text()
-        for c in parse_file(p, rel):
-            classes[c.name] = c
-    pm = ProjectModel(root=root, classes=classes, sources=sources, pom=parse_pom(root / "pom.xml"))
-    webxml = root / "src/main/webapp/WEB-INF/web.xml"
-    if webxml.exists():
-        wx = _xml_strip_ns(ET.parse(webxml)).getroot()
-        pm.web_entry_classes = [base_type(s.text.strip()) for s in wx.iter("servlet-class")]
-    sc = root / "src/main/webapp/WEB-INF/struts-config.xml"
-    if sc.exists():
-        sx = ET.parse(sc).getroot()
-        pm.struts_actions = [(a.get("path"), base_type(a.get("type"))) for a in sx.iter("action")]
+    for mod in mods:
+        for p in sorted((root / mod / "src/main/java").rglob("*.java")):
+            rel = p.relative_to(root).as_posix()
+            sources[rel] = p.read_text(encoding="utf-8", errors="replace")
+            for c in parse_file(p, rel):
+                if c.name in classes and classes[c.name].file != rel:   # nested classes of the same name
+                    c.name = f"{p.stem}${c.name}"
+                    for m in c.methods:
+                        m.cls = c.name
+                classes[c.name] = c
+    pm = ProjectModel(root=root, classes=classes, sources=sources, pom=_merge_poms(root, mods), modules=mods)
+    for mod in mods:
+        webapp = root / mod / "src/main/webapp"
+        webxml = webapp / "WEB-INF/web.xml"
+        if webxml.exists():
+            wx = _xml_strip_ns(ET.parse(webxml)).getroot()
+            pm.web_entry_classes += [base_type(s.text.strip()) for s in wx.iter("servlet-class")]
+        sc = webapp / "WEB-INF/struts-config.xml"
+        if sc.exists():
+            sx = ET.parse(sc).getroot()
+            pm.struts_actions += [(a.get("path"), base_type(a.get("type"))) for a in sx.iter("action")]
+        if mod == "" and (root / "ground_truth.json").exists():
+            continue   # generated projects: views and descriptors carry no code references
+        if webapp.is_dir():
+            for p in sorted(webapp.rglob("*")):
+                if p.suffix in VIEW_SUFFIXES and p.is_file():
+                    pm.views[p.relative_to(root).as_posix()] = p.read_text(encoding="utf-8", errors="replace")
+        for x in sorted((root / mod / "src/main").rglob("*.xml")):
+            if x.name in ("web.xml", "faces-config.xml", "beans.xml", "persistence.xml", "ejb-jar.xml"):
+                try:
+                    tree = _xml_strip_ns(ET.parse(x)).getroot()
+                except ET.ParseError:
+                    continue
+                pm.declared_classes += [base_type(e.text.strip()) for t in DESCRIPTOR_TAGS
+                                        for e in tree.iter(t) if e.text and e.text.strip()]
     return pm

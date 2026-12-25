@@ -36,7 +36,7 @@ def maven_package(project: Path, timeout: int) -> dict:
     t0 = time.time()
     try:
         proc = subprocess.run([MVN, "-B", "-q", "-Dmaven.compiler.release=8", "package"], cwd=project,
-                              capture_output=True, text=True, timeout=timeout)
+                              capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout)
         rc, tail = proc.returncode, (proc.stdout + proc.stderr)[-1500:]
     except subprocess.TimeoutExpired:
         rc, tail = -1, f"timeout after {timeout}s"

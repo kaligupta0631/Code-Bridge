@@ -31,11 +31,14 @@ from langgraph.checkpoint.sqlite import SqliteSaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command, interrupt
 
-from ..analysis.analyzers import build_call_graph, business_rules, dead_code, entry_points, risk_ranking, smells
+from ..analysis.analyzers import (build_call_graph, business_rules, dead_code, entry_points, jee_entry_points,
+                                  risk_ranking, smells)
 from ..analysis.javaparse import ingest
 from ..sandbox.check import golden_check, summary as golden_summary
+from ..sandbox.runner import docker_available, docker_maven_test
 from ..security.scanners import code_scan, dependency_scan
-from ..transform.model_transformer import load_model
+from ..transform.model_transformer import compile_check, load_model, model_installed, unload_model
+from ..transform.real_code import KIND_LAYER, KIND_TARGET, RENAMED_TYPES, classify, common_package, compile_quarantine, transform_real_project
 from ..transform.rule_based import transform_project
 
 MAX_RETRIES = 3
@@ -61,7 +64,11 @@ class JobState(TypedDict, total=False):
     gate2: dict
     published: dict
     retries: int
+    # experiments only (scripts/ablation.py, FR-E2/FR-E3): any of "risk", "security", "retries", "model",
+    # "fallback" (model only: no rules for rejected drafts, no compile check). Gates stay on.
+    ablate: list
     events: Annotated[list, operator.add]
+    reviews: Annotated[list, operator.add]   # every gate decision, with the reviewer's time (FR-O5, FR-E7)
 
 
 def ev(agent: str, msg: str) -> list:
@@ -79,10 +86,9 @@ def _layer(c, pkg):
 def ingestion_agent(s: JobState):
     pm = ingest(s["project_dir"])
     meta = s.get("meta") or {}
-    if not meta:  # not a generated project: infer what the transformer needs
-        pkgs = sorted({c.package for c in pm.classes.values()})
-        base = re.sub(r"\.(web|service|dao|model|util)$", "", pkgs[0]) if pkgs else "app"
-        meta = {"package": base, "domain": Path(s["project_dir"]).name, "entities": []}
+    if not meta:  # a real project (FR-T8): no ground truth, any layout, maybe several modules
+        meta = {"package": common_package(c.package for c in pm.classes.values()),
+                "domain": Path(s["project_dir"]).name, "entities": [], "real": True}
     out = {"classes": len(pm.classes), "methods": sum(len(c.methods) for c in pm.classes.values()),
            "loc": sum(sum(1 for ln in t.splitlines() if ln.strip()) for t in pm.sources.values()),
            "java_version": pm.pom.get("java_version"), "dependencies": pm.pom.get("dependencies", []),
@@ -90,6 +96,11 @@ def ingestion_agent(s: JobState):
            "jaxrs": [c.name for c in pm.classes.values() if "Path" in c.annotations],
            "class_list": [{"name": c.name, "layer": _layer(c, meta["package"]), "file": c.file,
                            "methods": len(c.methods)} for c in pm.classes.values()]}
+    if meta.get("real"):
+        out["modules"] = pm.modules
+        for row, c in zip(out["class_list"], pm.classes.values()):
+            row["kind"] = classify(c, pm.sources[c.file])
+            row["layer"] = KIND_LAYER[row["kind"]]
     return {"ingestion": out, "meta": meta, "retries": 0,
             "events": ev("Ingestion", f"parsed {out['classes']} classes, {out['methods']} methods, "
                                       f"{out['loc']} LOC with tree-sitter")}
@@ -116,13 +127,17 @@ def comprehension_agent(s: JobState):
 def dependency_graph_agent(s: JobState):
     pm = ingest(s["project_dir"])
     g = build_call_graph(pm)
-    eps = sorted(entry_points(pm))
+    eps = sorted(entry_points(pm) | jee_entry_points(pm)[0])
     return {"graph": {"nodes": g.number_of_nodes(), "edges": [[u, v] for u, v in g.edges()], "entry_points": eps},
             "events": ev("Dependency Graph", f"{g.number_of_nodes()} nodes, {g.number_of_edges()} edges, "
                                              f"{len(eps)} entry points")}
 
 
 def risk_deadcode_agent(s: JobState):
+    if "risk" in s.get("ablate", []):
+        return {"risk": {"dead_code": {"dead_classes": [], "dead_methods": [], "dead_branches": []}, "smells": [],
+                         "ranking": [], "complexity": []},
+                "events": ev("Risk & Dead-Code", "skipped (ablation): no dead code removed, no risk ranking")}
     pm = ingest(s["project_dir"])
     g = build_call_graph(pm)
     sm = smells(pm)
@@ -157,13 +172,16 @@ def planner_agent(s: JobState):
         if c["name"] in dead_cls_names:
             continue
         r = rank.get(c["name"], {})
-        steps.append({"class": c["name"], "layer": c["layer"], "target": TARGET.get(c["layer"], "review manually"),
+        target = KIND_TARGET[c["kind"]] if "kind" in c else TARGET.get(c["layer"], "review manually")
+        steps.append({"class": c["name"], "layer": c["layer"], "target": target,
                       "risk": r.get("level", "LOW"), "risk_score": r.get("risk", 0)})
     # leaves first (models, helpers), entry points last; inside a layer, lowest risk first
     steps.sort(key=lambda x: (LAYER_ORDER.get(x["layer"], 9), x["risk_score"]))
     plan = {"steps": steps, "remove_dead_classes": dead_classes, "remove_dead_methods": dead_methods,
             "remove_dead_branches": dead_branches, "kept_by_reviewer": sorted(keep),
-            "target": "Spring Boot 3.3.5, Java 17, javax -> jakarta, constructor injection",
+            "target": ("Spring Boot 3.3.5, Java 17, javax -> jakarta, container services mapped to Spring "
+                       "(real project: classes kept, not rewritten into controllers)" if s["meta"].get("real") else
+                       "Spring Boot 3.3.5, Java 17, javax -> jakarta, constructor injection"),
             "revision": (s.get("plan") or {}).get("revision", 0) + 1}
     return {"plan": plan, "events": ev("Migration Planner",
                                        f"plan v{plan['revision']}: {len(steps)} classes, remove "
@@ -171,12 +189,29 @@ def planner_agent(s: JobState):
                                        + (f"; keeping {', '.join(sorted(keep))} per reviewer" if keep else ""))}
 
 
+def duration(seconds) -> str:
+    if seconds is None:
+        return "untimed"
+    return f"{seconds:.0f} s" if seconds < 90 else f"{seconds / 60:.1f} min"
+
+
+def gate_result(n: int, s: JobState, decision: dict) -> dict:
+    """A gate's decision as state: the decision itself, one row in `reviews` and an event. The UI and the
+    CLI time how long the reviewer had the gate open and pass it as `seconds` (None when not timed)."""
+    approved = bool(decision.get("approved"))
+    secs = decision.get("seconds")
+    review = {"gate": n, "plan_revision": s["plan"]["revision"], "approved": approved,
+              "reviewer": decision.get("reviewer") or "reviewer", "comment": decision.get("comment") or "",
+              "seconds": None if secs is None else round(float(secs), 1), "at": time.strftime("%Y-%m-%d %H:%M:%S")}
+    msg = (("APPROVED" if approved else "REJECTED") + f" by {review['reviewer']}"
+           + (f" after {duration(review['seconds'])}" if review["seconds"] is not None else "")
+           + (f": {review['comment']}" if review["comment"] else ""))
+    return {f"gate{n}": decision, "reviews": [review], "events": ev(f"Human Gate {n}", msg)}
+
+
 def gate1_node(s: JobState):
     decision = interrupt({"gate": 1, "title": "Review the migration plan", "plan": s["plan"]})
-    approved = bool(decision.get("approved"))
-    return {"gate1": decision, "events": ev("Human Gate 1", ("APPROVED" if approved else "REJECTED")
-                                            + f" by {decision.get('reviewer', 'reviewer')}"
-                                            + (f": {decision.get('comment')}" if decision.get("comment") else ""))}
+    return gate_result(1, s, decision)
 
 
 def transformation_agent(s: JobState):
@@ -184,17 +219,81 @@ def transformation_agent(s: JobState):
     analysis = {"classes": [{"name": c["name"], "file": c["file"]} for c in s["ingestion"]["class_list"]],
                 "dead_code": {"dead_classes": plan["remove_dead_classes"], "dead_methods": plan["remove_dead_methods"],
                               "dead_branches": plan["remove_dead_branches"]}}
-    model = load_model()
-    res = transform_project(s["project_dir"], s["staging_dir"], analysis, s["meta"], model=model)
-    how = "fine-tuned model + rule fallback" if model else "rule-based transformer (no trained model installed)"
+    retry = s.get("retries", 0) > 0
+    if s["meta"].get("real"):
+        return transform_real(s, analysis)
+    ablate = s.get("ablate", [])
+    # a retry after failed tests uses the rules only
+    model = None if retry or "model" in ablate else load_model()
+    strict = "fallback" not in ablate
+    res = transform_project(s["project_dir"], s["staging_dir"], analysis, s["meta"], model=model, strict=strict)
+    st = res["model"]
+    used_model = model is not None
+    if used_model:
+        model = None
+        unload_model()          # Maven and the sandbox need the memory more than the next job needs the speed
+    if not used_model:
+        how = "rule-based transformer" + (" (ablation: model off)" if "model" in ablate
+                                          else " (retry after failed tests: rules only)" if retry and model_installed()
+                                          else " (no trained model installed)")
+        note = ""
+    else:
+        how = "fine-tuned model + rule fallback" if strict else "fine-tuned model only (no rule fallback)"
+        if not strict:
+            st["compile_check"] = {"status": "skipped (model only)", "reverted": []}
+        elif st["model_used"] and _maven_available():
+            st["compile_check"] = compile_check(s["staging_dir"], s["project_dir"], res, _mvn())
+        elif st["model_used"]:
+            st["compile_check"] = {"status": "skipped: Maven with JDK 17+ not found", "reverted": []}
+        note = "; " + model_summary(st)
     return {"transform": {"log": res["log"], "diffs": res["diffs"], "file_map": res["file_map"],
-                          "model": res["model"], "engine": how},
-            "events": ev("Code Transformation", f"{len(res['diffs'])} files rewritten using {how}")}
+                          "model": st, "engine": how},
+            "events": ev("Code Transformation", f"{len(res['diffs'])} files rewritten using {how}{note}")}
+
+
+def engine_line(tr: dict) -> str:
+    st = tr.get("model", {})
+    return tr["engine"] + (f": {model_summary(st)}" if st.get("model_used", 0) + st.get("fallback", 0) else "")
+
+
+def model_summary(st: dict) -> str:
+    """One line on what the model did (FR-D2: fallback rate)."""
+    asked = st.get("model_used", 0) + st.get("fallback", 0)
+    if not asked:
+        return "model not used"
+    why = ", ".join(f"{n} {r}" for r, n in sorted(st.get("reasons", {}).items(), key=lambda x: -x[1]))
+    cc = st.get("compile_check", {}).get("status")
+    return (f"model drafted {st['model_used']}/{asked} classes, fallback rate {st['fallback'] / asked:.0%}"
+            + (f" ({why})" if why else "") + f"; {st.get('units', 0)} units in {st.get('seconds', 0):.0f}s"
+            + (f"; compile check {cc}" if cc else ""))
+
+
+def transform_real(s: JobState, analysis: dict) -> dict:
+    """Real projects (FR-T8): the real-code rules, then compile and move what does not compile to manual/."""
+    res = transform_real_project(s["project_dir"], s["staging_dir"], analysis, s["meta"])
+    cq = {"status": "skipped: Maven with JDK 17+ not found"}
+    if _maven_available():
+        cq = compile_quarantine(s["staging_dir"], res, _mvn())
+    manual = res["manual"]
+    note = (f"{len(res['file_map']) - len(manual)}/{len(res['file_map'])} classes in the build, "
+            f"{len(manual)} to manual/ ({sum(m['stage'] == 'rules' for m in manual)} by rule, "
+            f"{sum(m['stage'] != 'rules' for m in manual)} by compile errors); compile: {cq['status']}")
+    return {"transform": {"log": res["log"], "diffs": res["diffs"], "file_map": res["file_map"], "manual": manual,
+                          "compile": {k: v for k, v in cq.items() if k != "tail"},
+                          "model": res["model"], "engine": "real-project rules (T14-T24); model not used: "
+                                                            "it was trained on generated layouts only"},
+            "events": ev("Code Transformation", f"{len(res['diffs'])} files rewritten using the real-project "
+                                                f"rules; {note}")}
 
 
 def security_agent(s: JobState):
     """OSV-Scanner (dependencies) and Semgrep (code) on the legacy and the migrated project, in
     parallel; each falls back to the offline table / built-in checks when its tool is missing."""
+    if "security" in s.get("ablate", []):
+        return {"security": {"cves_before": [], "cves_after": [], "deps_before": [], "deps_after": [],
+                             "unchecked_after": [], "code_findings_before": [], "code_findings_after": [],
+                             "scanner": "skipped (ablation)"},
+                "events": ev("Security Scan", "skipped (ablation): nothing scanned or reported")}
     legacy = ingest(s["project_dir"])
     modern = ingest(s["staging_dir"])
     with ThreadPoolExecutor(max_workers=4) as pool:
@@ -221,7 +320,7 @@ def _mvn() -> str:
 
 def _maven_available():
     try:
-        out = subprocess.run([_mvn(), "-v"], capture_output=True, text=True, timeout=60)
+        out = subprocess.run([_mvn(), "-v"], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60)
         m = re.search(r"Java version: (\d+)", out.stdout)
         return out.returncode == 0 and m and int(m.group(1)) >= 17
     except Exception:
@@ -232,17 +331,34 @@ def test_sandbox_agent(s: JobState):
     legacy = ingest(s["project_dir"])
     modern = ingest(s["staging_dir"])
     # 1) static behaviour check: every business rule survives with the same resolved condition
-    norm = lambda r: (r["class"], re.sub(r"\s+", "", r["condition_resolved"]), r["then"], r["else"])
-    rb = {norm(r) for r in business_rules(legacy)}
+    renames = RENAMED_TYPES if s["meta"].get("real") else {}
+
+    def norm(r):
+        out = [r["then"], r["else"]]
+        for old, new in renames.items():
+            out = [re.sub(rf"\b{old}\b", new, x) if x else x for x in out]
+        return (r["class"], re.sub(r"\s+", "", r["condition_resolved"]), *out)
+
+    manual = {m["class"] for m in s["transform"].get("manual", [])}
+    rb_all = {norm(r) for r in business_rules(legacy)}
+    rb = {r for r in rb_all if r[0] not in manual}   # rules in classes left for manual work are not checked
     ra = {norm(r) for r in business_rules(modern)}
     lost = sorted(rb - ra)
     n_tests = sum(t.read_text().count("@Test") for t in Path(s["staging_dir"]).rglob("*Test.java"))
-    res = {"rules_before": len(rb), "rules_after": len(ra), "rules_lost": [list(x) for x in lost],
-           "characterization_tests": n_tests, "maven": "skipped"}
+    res = {"rules_before": len(rb), "rules_after": len(ra & rb), "rules_lost": [list(x) for x in lost],
+           "rules_manual": len(rb_all) - len(rb), "characterization_tests": n_tests, "maven": "skipped"}
     # 2) sandbox run: compile + run all characterization tests on the migrated code
-    if s.get("run_maven") and _maven_available():
-        proc = subprocess.run([_mvn(), "-q", "-B", "test"], cwd=s["staging_dir"], capture_output=True, text=True,
+    if s.get("run_maven") and s["meta"].get("real") and s.get("run_sandbox", "off") != "off" and docker_available():
+        # real projects: run on the target JDK 17 (newer local JDKs break libraries such as Artemis 2.33)
+        shutil.rmtree(Path(s["staging_dir"]) / "target", ignore_errors=True)
+        proc = docker_maven_test(s["staging_dir"])
+        res["maven_runtime"] = "JDK 17 (Docker)"
+    elif s.get("run_maven") and _maven_available():
+        proc = subprocess.run([_mvn(), "-q", "-B", "test"], cwd=s["staging_dir"], capture_output=True, text=True, encoding="utf-8", errors="replace",
                               timeout=900)
+    else:
+        proc = None
+    if proc is not None:
         reports = list(Path(s["staging_dir"]).glob("target/surefire-reports/*.txt"))
         run = fail = 0
         for r in reports:
@@ -262,7 +378,8 @@ def test_sandbox_agent(s: JobState):
         gm_ok = gm["status"].startswith("skipped") or (gm["status"] == "ran" and gm["rate"] == 1.0)
     ok = not lost and gm_ok and (res["maven"] == "passed" or res["maven"].startswith("skipped"))
     res["passed"] = bool(ok)
-    msg = (f"rules preserved {len(ra & rb)}/{len(rb)}; {n_tests} characterization tests carried over; "
+    manual_note = f" ({res['rules_manual']} more in manual/)" if res["rules_manual"] else ""
+    msg = (f"rules preserved {len(ra & rb)}/{len(rb)}{manual_note}; {n_tests} characterization tests carried over; "
            f"maven: {res['maven']}" + (f" ({res.get('tests_run')} run, {res.get('tests_failed')} failed)"
                                        if 'tests_run' in res else ""))
     if "golden_master" in res:
@@ -275,7 +392,9 @@ def documentation_agent(s: JobState):
     rules = s["comprehension"]["business_rules"]
     lines = [f"# Migration report: {s['meta'].get('domain', 'project')}", "",
              f"Target: {p['target']}. Plan revision {p['revision']}, approved at Gate 1 by "
-             f"{s['gate1'].get('reviewer', 'reviewer')}.", "", "## Result", "",
+             f"{s['gate1'].get('reviewer', 'reviewer')}"
+             + (f" after {duration(s['gate1']['seconds'])} of review" if s["gate1"].get("seconds") is not None else "")
+             + ".", "", "## Result", "",
              f"- Classes migrated: {len(p['steps'])}",
              f"- Dead code removed: {len(p['remove_dead_classes'])} classes, {len(p['remove_dead_methods'])} methods, "
              f"{len(p['remove_dead_branches'])} branches",
@@ -288,14 +407,33 @@ def documentation_agent(s: JobState):
              f"- Scanners: {sec.get('scanner', 'offline')}" + (
                  f"; versions managed by the parent POM were not checked: {', '.join(sec['unchecked_after'])}"
                  if sec.get("unchecked_after") else ""), "",
-             f"Engine: {tr['engine']}.", "", "## Business rules recovered", ""]
+             f"Engine: {tr['engine']}." + (f" Model: {model_summary(tr['model'])}."
+                                            if tr.get("model", {}).get("model_used", 0) + tr.get("model", {}).get(
+                                                "fallback", 0) else ""), "", "## Business rules recovered", ""]
     lines += [f"- `{r['class']}.{r['method']}` line {r['start_line']}: {r['statement']}" for r in rules]
     lines += ["", "## Transformation log", ""] + [f"- {l}" for l in tr["log"]]
     lines += ["", "## Open items for the reviewer", ""]
     lines += [f"- {f['rule']} in `{f['class']}` line {f['start_line']}" for f in sec["code_findings_after"]] or ["- none"]
-    lines += ["", "## Endpoint changes", "",
-              "- Struts `*.do` URLs map to the same path without `.do`.",
-              "- JAX-RS resources keep their paths under the Spring context root (no `/api` prefix)."]
+    if s["meta"].get("real"):
+        cq, manual = tr.get("compile", {}), tr.get("manual", [])
+        total = len(tr["file_map"])
+        lines += ["", "## Real project: what is in the build", "",
+                  f"- Modules merged into one Spring Boot project: {', '.join(s['ingestion'].get('modules', [])) or 'one'}",
+                  f"- Classes in the build: {total - len(manual)}/{total} (compile: {cq.get('status', 'not run')}"
+                  + (f", {cq.get('rounds')} rounds" if cq.get("rounds") else "") + ")",
+                  f"- Tests: {t['maven']}" + (f", {t['tests_run'] - t['tests_failed']}/{t['tests_run']} pass"
+                                              if t.get("tests_run") else "")
+                  + (f" on {t['maven_runtime']}" if t.get("maven_runtime") else ""),
+                  "", "## Manual work (moved to manual/, not compiled)", ""]
+        lines += [f"- `{m['class']}` ({m['stage']}): {m['reason']}" for m in manual] or ["- none"]
+        lines += ["", "## Endpoint changes", "",
+                  "- Servlet, filter and listener URLs are unchanged; the context root is `/` (set "
+                  "`server.servlet.context-path` to keep the old one).",
+                  "- JNDI names resolve to Spring beans through `SpringContext.lookup` (JMS destinations by name)."]
+    else:
+        lines += ["", "## Endpoint changes", "",
+                  "- Struts `*.do` URLs map to the same path without `.do`.",
+                  "- JAX-RS resources keep their paths under the Spring context root (no `/api` prefix)."]
     routes = [r for r in t.get("golden_master", {}).get("routes", []) if r["legacy"] != r["modern"]]
     if routes:
         lines += ["", "| Legacy URL | New URL |", "| --- | --- |"]
@@ -313,11 +451,9 @@ def documentation_agent(s: JobState):
 
 def gate2_node(s: JobState):
     decision = interrupt({"gate": 2, "title": "Review code diff, security scan and tests",
-                          "diffs": s["transform"]["diffs"], "security": s["security"], "tests": s["tests"]})
-    approved = bool(decision.get("approved"))
-    return {"gate2": decision, "events": ev("Human Gate 2", ("APPROVED" if approved else "REJECTED")
-                                            + f" by {decision.get('reviewer', 'reviewer')}"
-                                            + (f": {decision.get('comment')}" if decision.get("comment") else ""))}
+                          "diffs": s["transform"]["diffs"], "security": s["security"], "tests": s["tests"],
+                          "engine": engine_line(s["transform"])})
+    return gate_result(2, s, decision)
 
 
 def publish_node(s: JobState):
@@ -340,7 +476,9 @@ def after_gate1(s: JobState):
 
 
 def after_tests(s: JobState):
-    if s["tests"]["passed"] or s.get("retries", 0) >= MAX_RETRIES:
+    # a retry falls back from model drafts to the rules; real projects use the rules only, so it would repeat
+    if s["tests"]["passed"] or s.get("retries", 0) >= MAX_RETRIES or s["meta"].get("real") \
+            or "retries" in s.get("ablate", []):
         return "documentation"
     return "transformation"
 
@@ -440,5 +578,5 @@ def pending_interrupt(result):
     return intr[0].value if intr else None
 
 
-__all__ = ["build_graph", "Command", "pending_interrupt", "JobState", "job_config", "job_result", "job_status",
+__all__ = ["build_graph", "Command", "duration", "pending_interrupt", "JobState", "job_config", "job_result", "job_status",
            "list_jobs", "sqlite_checkpointer"]

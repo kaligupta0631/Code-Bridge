@@ -48,7 +48,7 @@ def _pmd(args: list, cwd: Path, timeout: int) -> subprocess.CompletedProcess:
     exe = find_tool("pmd")
     if exe is None:
         raise RuntimeError("PMD not found (set PMD_HOME or put pmd on PATH)")
-    return subprocess.run([exe] + args, cwd=cwd, capture_output=True, text=True, timeout=timeout)
+    return subprocess.run([exe] + args, cwd=cwd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout)
 
 
 def run(project_dir, timeout: int = 300) -> dict:

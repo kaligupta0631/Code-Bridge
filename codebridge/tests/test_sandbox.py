@@ -1,6 +1,7 @@
 """Golden master (FR-G11) and sandbox record/replay (FR-V4, FR-V5) without Java or Docker:
 apps are stood in for by a small HTTP server that answers from a table."""
 import json
+import os
 import threading
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -200,3 +201,33 @@ def test_pick_mode(monkeypatch):
     assert runner.pick_mode("auto") == "local" and runner.pick_mode("docker") is None
     with pytest.raises(ValueError):
         runner.pick_mode("cloud")
+
+
+def test_stop_ends_the_whole_process_tree(tmp_path):
+    """Local mode starts `java`, which on Windows is often a launcher that runs the real JVM as a child."""
+    import subprocess
+    import sys
+    import time
+    from codebridge.sandbox.runner import _start, _stop
+    pid_file = tmp_path / "child.pid"
+    child = "import os, time; open(r'%s', 'w').write(str(os.getpid())); time.sleep(120)" % pid_file
+    parent = "import subprocess, sys; subprocess.run([sys.executable, '-c', %r])" % child
+    with open(tmp_path / "out.log", "w") as fh:
+        proc = _start([sys.executable, "-c", parent], fh, tmp_path)
+    for _ in range(100):
+        if pid_file.exists() and pid_file.read_text():
+            break
+        time.sleep(0.1)
+    pid = int(pid_file.read_text())
+    _stop(proc)
+    time.sleep(0.5)
+    if os.name == "nt":
+        out = subprocess.run(["tasklist", "/FI", f"PID eq {pid}", "/NH"], capture_output=True, text=True).stdout
+        assert str(pid) not in out
+    else:
+        try:
+            os.kill(pid, 0)
+            alive = True
+        except ProcessLookupError:
+            alive = False
+        assert not alive

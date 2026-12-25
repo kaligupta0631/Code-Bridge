@@ -63,15 +63,16 @@ def parse_osv(data: dict) -> dict:
     return out
 
 
-def osv_scan(project_dir) -> dict | None:
-    """Run OSV-Scanner; None if it is unavailable or failed."""
+def osv_scan(project_dir, modules=("",)) -> dict | None:
+    """Run OSV-Scanner on the project's POM (and each module's); None if it is unavailable or failed."""
     exe = find_tool("osv-scanner") if scanners_enabled() else None
-    pom = Path(project_dir) / "pom.xml"
-    if exe is None or not pom.exists():
+    poms = [p for p in dict.fromkeys(Path(project_dir) / m / "pom.xml" for m in ("", *modules)) if p.exists()]
+    if exe is None or not poms:
         return None
     try:
-        r = subprocess.run([exe, "scan", "source", "-L", str(pom), "--no-resolve", "--format", "json"],
-                           capture_output=True, text=True, timeout=OSV_TIMEOUT)
+        r = subprocess.run([exe, "scan", "source", *[a for p in poms for a in ("-L", str(p))], "--no-resolve",
+                            "--format", "json"],
+                           capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=OSV_TIMEOUT)
     except (OSError, subprocess.TimeoutExpired):
         return None
     if r.returncode not in (0, 1):  # 1 = vulnerabilities found
@@ -86,7 +87,8 @@ def dependency_scan(project_dir, pm: ProjectModel | None = None) -> dict:
     """Dependencies with their known vulnerabilities, from OSV-Scanner or the offline table."""
     pom = pm.pom if pm is not None else parse_pom(Path(project_dir) / "pom.xml")
     deps = pom.get("dependencies", [])
-    found = osv_scan(project_dir)
+    mods = tuple(m for m in pm.modules if m) if pm is not None else ()
+    found = osv_scan(project_dir, mods) if mods else osv_scan(project_dir)
     if found is None:
         table = dependency_cves(pm) if pm is not None else dependency_cves(_PomOnly(pom))
         return {"source": "offline CVE table", "dependencies": table, "unchecked": []}
@@ -134,8 +136,11 @@ def semgrep_scan(project_dir) -> list | None:
     config = os.environ.get("CODEBRIDGE_SEMGREP_CONFIG", str(SEMGREP_RULES))
     env = {**os.environ, "PYTHONUTF8": "1", "SEMGREP_SEND_METRICS": "off"}
     try:
-        r = subprocess.run([exe, "--config", config, "--metrics=off", "--json", "--quiet", "src/main/java"],
-                           cwd=project_dir, capture_output=True, text=True, timeout=SEMGREP_TIMEOUT, env=env)
+        # --no-git-ignore: projects live under workspace/, which git ignores, and Semgrep skips
+        # git-ignored files by default (it then scanned nothing and reported no findings).
+        r = subprocess.run([exe, "--config", config, "--metrics=off", "--json", "--quiet", "--no-git-ignore",
+                            "src/main/java"],
+                           cwd=project_dir, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=SEMGREP_TIMEOUT, env=env)
         data = json.loads(r.stdout or "{}")
     except (OSError, subprocess.TimeoutExpired, json.JSONDecodeError):
         return None

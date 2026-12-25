@@ -23,7 +23,20 @@ SPRING_COMPONENTS = {"RestController", "Controller", "Service", "Repository", "C
 # ----------------------------------------------------------------------------
 # Analyses added for the harder variants (FR-G16). Each can be switched off to measure what it
 # contributes (scripts/batch_eval.py --ablate); with all four off the analyzer behaves as in M1.
-FEATURES = ("dispatch", "reflection", "nested_ifs", "predicates")
+FEATURES = ("dispatch", "reflection", "nested_ifs", "predicates", "jee")
+
+# "jee": what a Java EE container calls on real projects (FR-T8). Generated projects use none of it.
+JEE_COMPONENTS = {"WebServlet", "WebFilter", "WebListener", "ServerEndpoint", "ClientEndpoint", "MessageDriven",
+                  "Provider", "ApplicationPath", "FacesConverter", "FacesValidator", "FacesComponent", "Named",
+                  "ManagedBean", "Stateless", "Stateful", "Singleton", "ApplicationScoped", "RequestScoped",
+                  "SessionScoped", "ConversationScoped", "Dependent", "Interceptor", "Decorator", "Entity",
+                  "Embeddable", "MappedSuperclass", "Converter", "Startup"}
+JEE_CALLBACKS = {"PostConstruct", "PreDestroy", "Schedule", "Schedules", "Timeout", "AroundInvoke",
+                 "AroundConstruct", "AroundTimeout", "PrePersist", "PostPersist", "PreUpdate", "PostUpdate",
+                 "PreRemove", "PostRemove", "PostLoad", "OnOpen", "OnClose", "OnMessage", "OnError", "Produces",
+                 "Disposes", "Override"}
+OBJECT_METHODS = {"toString", "equals", "hashCode", "finalize", "clone", "readObject", "writeObject",
+                  "readResolve", "writeReplace", "close", "run", "call", "compareTo", "compare", "iterator"}
 _disabled: set = set()
 
 
@@ -208,6 +221,67 @@ def build_call_graph(pm: ProjectModel) -> nx.DiGraph:
     return g
 
 
+JEE_WEB = {"WebServlet": SERVLET_ENTRY_METHODS | {"doHead", "doOptions", "doTrace", "getServletInfo",
+                                                 "getLastModified"},
+           "WebFilter": {"init", "doFilter", "destroy"}}
+
+
+def _property(name: str) -> str:
+    """JavaBeans property of an accessor, as java.beans.Introspector names it: the rest after get/set/is,
+    decapitalised unless its first two letters are capitals (getTSIA -> TSIA, setmaxQuotes -> maxQuotes)."""
+    p = re.sub(r"^(get|set|is)(?=\w)", "", name)
+    if p == name or (len(p) > 1 and p[:2].isupper()):
+        return p
+    return p[:1].lower() + p[1:]
+
+
+def _observes(m) -> bool:
+    params = m.node.child_by_field_name("parameters") if m.node is not None else None
+    return params is not None and "@Observes" in txt(params)
+
+
+def jee_entry_points(pm: ProjectModel) -> tuple[set, dict]:
+    """Container-called code in a real Java EE project: (roots, waiting). Roots: constructors of container
+    classes (annotated components, classes named in descriptors or views), lifecycle and event callbacks,
+    and every method or bean property named in a JSP/JSF view (EL and scriptlets; matched by name, as for
+    unresolved receivers). Waiting: methods a framework calls once their class exists (callbacks of an
+    external supertype: overrides, Object methods, every public method of a class with an external
+    non-marker supertype), keyed by "Class.<init>"."""
+    roots, waiting = set(), defaultdict(list)
+    if not enabled("jee"):
+        return roots, waiting
+    words = set()
+    for text in pm.views.values():
+        words.update(re.findall(r"[A-Za-z_]\w*", text))
+    declared = set(pm.declared_classes)
+    project = set(pm.classes)
+    markers = {"Serializable", "Cloneable", "Object", None}
+    created = {t for m in pm.all_methods() for t in m.news}
+    for c in pm.classes.values():
+        ext = [t for t in [c.superclass, *c.interfaces]
+               if t not in project and (t.rsplit(".", 1)[-1] if t else t) not in markers]
+        header = pm.sources.get(c.file, "").splitlines()[max(c.start - 1, 0):c.start + 12]
+        # classes named as literals in a component's annotations: WebSocket encoders/decoders, listeners
+        if JEE_COMPONENTS & set(c.annotations):
+            for lit in re.findall(r"(\w+)\.class\b", "\n".join(header).split("{", 1)[0]):
+                roots.add(f"{lit}.<init>")
+        if {"Remote", "WebService"} & set(c.annotations):   # called by clients outside the application
+            roots.update(m.key for m in c.methods)
+        if JEE_COMPONENTS & set(c.annotations) or c.name in declared or c.name in words \
+                or ("$" in c.name and c.name.split("$")[1] in created):
+            roots.add(f"{c.name}.<init>")
+        web = set().union(*(JEE_WEB.get(a, set()) for a in c.annotations))
+        for m in c.methods:
+            prop = _property(m.name)
+            if (JEE_CALLBACKS - {"Override"}) & set(m.annotations) or _observes(m) or m.name in web \
+                    or m.name in words or (prop != m.name and prop in words):
+                roots.add(m.key)
+            elif m.name in OBJECT_METHODS or ("Override" in m.annotations and (ext or c.superclass is None)) \
+                    or (ext and re.search(r"\b(public|protected)\b", m.modifiers) and "static" not in m.modifiers):
+                waiting[f"{c.name}.<init>"].append(m.key)
+    return roots, waiting
+
+
 def entry_points(pm: ProjectModel) -> set:
     eps = set()
     struts = {t for _, t in pm.struts_actions}
@@ -235,9 +309,10 @@ def entry_points(pm: ProjectModel) -> set:
 # ----------------------------------------------------------------------------
 def dead_code(pm: ProjectModel, g: nx.DiGraph) -> dict:
     eps = entry_points(pm)
+    jee_roots, waiting = jee_entry_points(pm)   # waiting: "Sub.<init>" -> methods reachable once Sub exists
+    eps |= jee_roots
     reached = set()
     frontier = list(eps)
-    waiting = defaultdict(list)  # "Sub.<init>" -> overrides reachable once Sub is instantiated
     while frontier:
         n = frontier.pop()
         if n in reached:

@@ -61,7 +61,7 @@ def digest(text: str, key_lines: int = 30, tail: int = 40) -> str:
 
 
 def _run(cmd, timeout=60, **kw) -> subprocess.CompletedProcess:
-    return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, **kw)
+    return subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout, **kw)
 
 
 def docker_available() -> bool:
@@ -144,6 +144,16 @@ def docker_run_command(kind: str, name: str, project: Path, gm_dir: Path, m2: Pa
             IMAGES[kind]]
 
 
+def docker_maven_test(project: str | Path, timeout: int = 1500) -> subprocess.CompletedProcess:
+    """`mvn test` on the migrated code's target JDK (17) in the modern image, capped like the app runs.
+    The project is the staging copy (output), mounted read-write for target/; the Maven repository is shared."""
+    ensure_image("modern")
+    return _run(["docker", "run", "--rm", "--memory", MEMORY, "--memory-swap", MEMORY, "--cpus", CPUS,
+                 "--mount", f"type=bind,src={Path(project).resolve()},dst=/work",
+                 "--mount", f"type=bind,src={maven_repo().resolve()},dst=/root/.m2/repository",
+                 "-w", "/work", "--entrypoint", "mvn", IMAGES["modern"], "-q", "-B", "test"], timeout=timeout)
+
+
 @contextmanager
 def _docker_app(kind: str, project: Path, gm_dir: Path, log=print):
     ensure_image(kind, log)
@@ -203,6 +213,31 @@ def _load_db(url: str, h2: Path, scripts: list[Path]) -> None:
                 raise SandboxError(f"loading {script.name} failed", p.stdout + p.stderr)
 
 
+def _start(cmd: list[str], out, cwd) -> subprocess.Popen:
+    """Start an app in its own process group, so _stop() can end it together with its children."""
+    kw = {} if os.name == "nt" else {"start_new_session": True}
+    return subprocess.Popen(cmd, stdout=out, stderr=subprocess.STDOUT, cwd=cwd, **kw)
+
+
+def _stop(proc: subprocess.Popen) -> None:
+    """Stop an app and every process it started. On Windows `java` on the PATH is often Oracle's
+    launcher stub, which runs the real JVM as a child: ending only the stub would leave the app running."""
+    if proc.poll() is None:
+        if os.name == "nt":
+            _run(["taskkill", "/PID", str(proc.pid), "/T", "/F"], timeout=30)
+        else:
+            import signal
+            try:
+                os.killpg(proc.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+    try:
+        proc.wait(timeout=20)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait(timeout=10)
+
+
 @contextmanager
 def _local_app(kind: str, project: Path, gm_dir: Path, log=print):
     tmp = Path(tempfile.mkdtemp(prefix=f"codebridge-{kind}-"))
@@ -231,7 +266,7 @@ def _local_app(kind: str, project: Path, gm_dir: Path, log=print):
                    "--spring.sql.init.mode=never"]
         log_file = tmp / "app.log"
         with open(log_file, "w") as fh:
-            proc = subprocess.Popen(cmd, stdout=fh, stderr=subprocess.STDOUT, cwd=work)
+            proc = _start(cmd, fh, work)
 
         def logs() -> str:
             return digest(log_file.read_text(errors="replace"))
@@ -244,12 +279,8 @@ def _local_app(kind: str, project: Path, gm_dir: Path, log=print):
             raise SandboxError(f"{kind} app did not start: {ex}", logs()) from None
         yield App(kind, "local", base, logs)
     finally:
-        if proc and proc.poll() is None:
-            proc.terminate()
-            try:
-                proc.wait(timeout=20)
-            except subprocess.TimeoutExpired:
-                proc.kill()
+        if proc:
+            _stop(proc)
         shutil.rmtree(tmp, ignore_errors=True)
 
 

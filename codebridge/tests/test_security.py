@@ -61,6 +61,25 @@ def test_parse_semgrep_relative_paths_and_cwe(tmp_path):
     assert f["check_id"] == "cwe-89-sql-built-by-concatenation"
 
 
+def test_semgrep_scans_git_ignored_projects(tmp_path, monkeypatch):
+    """Projects live under the git-ignored workspace/; Semgrep skips ignored files unless told not to."""
+    (tmp_path / "src/main/java").mkdir(parents=True)
+    seen = {}
+
+    class Done:
+        returncode, stdout = 0, '{"results": []}'
+
+    def fake_run(cmd, **kw):
+        seen["cmd"] = cmd
+        return Done()
+
+    monkeypatch.setenv("CODEBRIDGE_SCANNERS", "on")
+    monkeypatch.setattr(scanners, "find_tool", lambda tool: "semgrep")
+    monkeypatch.setattr(scanners.subprocess, "run", fake_run)
+    assert scanners.semgrep_scan(tmp_path) == []
+    assert "--no-git-ignore" in seen["cmd"]
+
+
 def test_semgrep_rules_cover_the_required_cwes():
     import yaml
     rules = yaml.safe_load(scanners.SEMGREP_RULES.read_text())["rules"]

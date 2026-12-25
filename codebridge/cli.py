@@ -9,6 +9,7 @@
 """
 import argparse
 import json
+import time
 from pathlib import Path
 
 from codebridge.analysis.run import analyze
@@ -66,15 +67,18 @@ def ask(payload, auto):
         print(f"  CVEs: {len(sec['cves_before'])} -> {len(sec['cves_after'])}; code findings after: "
               f"{len(sec['code_findings_after'])}  [{sec.get('scanner', 'offline')}]")
         print(f"  rules preserved {t['rules_after']}/{t['rules_before']}, maven: {t['maven']}")
+        if payload.get("engine"):
+            print(f"  engine: {payload['engine']}")
         if "golden_master" in t:
             print(f"  {golden_summary(t['golden_master'])}")
     if auto:
         print("  --auto-approve set (debug only): approving")
-        return {"approved": True, "reviewer": "auto (debug)", "comment": ""}
+        return {"approved": True, "reviewer": "auto (debug)", "comment": "", "seconds": None}
+    shown = time.monotonic()   # FR-O5: time from showing the gate to the decision
     who = input("Reviewer name: ").strip() or "reviewer"
     ok = input("Approve? [y/N]: ").strip().lower() == "y"
     comment = input("Comment (e.g. 'keep LegacyHelper.padLeft'): ").strip()
-    return {"approved": ok, "reviewer": who, "comment": comment}
+    return {"approved": ok, "reviewer": who, "comment": comment, "seconds": round(time.monotonic() - shown, 1)}
 
 
 def cmd_migrate(a):

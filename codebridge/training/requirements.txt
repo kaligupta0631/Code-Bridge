@@ -1,5 +1,10 @@
-# Only needed for training (Kaggle/Colab) or to run the trained model on the laptop.
-torch
-transformers>=4.44
-datasets
-accelerate
+# Only needed to export pairs, train (Kaggle), evaluate, or run the trained model on the laptop.
+# Not in the main requirements.txt: without them the pipeline uses the rule-based transformer.
+# CPU build of PyTorch: pip install torch==2.9.1 --index-url https://download.pytorch.org/whl/cpu
+torch==2.9.1
+transformers==4.57.6      # same version on Kaggle (train_codet5_kaggle.py pins it), so the model loads here
+accelerate>=1.0           # Kaggle only (the Trainer)
+kaggle==2.2.5             # training/kaggle_run.py
+six                       # needed by kaggle 2.2.5 but not declared by it
+# codebleu 0.8.0 pins tree-sitter<0.27 but works with the 0.27 the analyzer uses: install it without deps
+#   pip install --no-deps codebleu==0.8.0

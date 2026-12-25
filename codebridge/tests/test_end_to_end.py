@@ -57,3 +57,23 @@ def test_paused_job_survives_a_restart(tmp_path):
     res = g2.invoke(Command(resume={"approved": True, "reviewer": "test"}), cfg)
     assert pending_interrupt(res)["gate"] == 2
     assert list_jobs(g2)[0]["status"] == "waiting at gate 2"
+
+
+def test_gate_decisions_are_timed_and_kept(tmp_path):
+    """FR-O5: reviewer, decision, comment and time at each gate; a rejection and the re-review both stay."""
+    p, gt = generate(6, tmp_path / "gen", size="small")
+    g = build_graph()
+    cfg = job_config()
+    g.invoke({"project_dir": str(p), "staging_dir": str(tmp_path / "stage"), "output_dir": str(tmp_path / "out"),
+              "meta": gt["meta"], "run_maven": False, "events": []}, cfg)
+    g.invoke(Command(resume={"approved": False, "reviewer": "asha", "comment": "keep LegacyHelper.padLeft",
+                             "seconds": 95.24}), cfg)
+    g.invoke(Command(resume={"approved": True, "reviewer": "asha", "seconds": 30}), cfg)
+    res = g.invoke(Command(resume={"approved": True, "reviewer": "ravi", "seconds": 240.0}), cfg)
+    assert res["published"]
+    rows = [(r["gate"], r["plan_revision"], r["approved"], r["reviewer"], r["seconds"]) for r in res["reviews"]]
+    assert rows == [(1, 1, False, "asha", 95.2), (1, 2, True, "asha", 30.0), (2, 2, True, "ravi", 240.0)]
+    assert res["reviews"][0]["comment"] == "keep LegacyHelper.padLeft"
+    gate_events = [e["msg"] for e in res["events"] if e["agent"].startswith("Human Gate")]
+    assert gate_events[0].startswith("REJECTED by asha after 1.6 min") and "after 4.0 min" in gate_events[-1]
+    assert "after 30 s of review" in res["docs"]["markdown"]
