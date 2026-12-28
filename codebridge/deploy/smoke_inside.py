@@ -1,6 +1,7 @@
 """The parts of smoke_test.sh that run inside the containers (piped into `python -`). Test users only."""
 from __future__ import annotations
 
+import os
 import shutil
 import subprocess
 import sys
@@ -154,7 +155,6 @@ def attack() -> None:
 
 # ---------------------------------------------------------------------------- the two services
 def web() -> None:
-    import os
     import socket
     need(os.getuid() == 10001, "web does not run as root")
     need(not Path("/var/run/docker.sock").exists(), "web cannot reach Docker")
@@ -179,6 +179,8 @@ def worker() -> None:
         works = bool(path) and subprocess.run([path, "--version"], capture_output=True, timeout=60).returncode == 0
         print(f"      {tool}: {'works' if works else 'BROKEN' if path else 'not installed (built-in checks are used)'}")
         need(works or not path, f"{tool} is usable or absent")
+    model = Path(os.environ["CODEBRIDGE_MODEL"])
+    need(os.access(model.parent, os.R_OK | os.X_OK), f"the model folder can be read ({'model' if model.exists() else 'no model'} installed)")
     try:
         import torch
         import transformers
