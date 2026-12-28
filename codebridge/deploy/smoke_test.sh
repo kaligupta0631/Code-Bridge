@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Checks a running installation (docs/deploy.md): sign-in, limits, isolation, a full migration, a killed worker and
-# a restart. Takes 10 to 20 minutes. Uses two test accounts and deletes them at the end; other users' data is not
+# a restart. Takes 3 to 15 minutes. Uses two test accounts and deletes them at the end; other users' data is not
 # touched, but the service is restarted twice. Run it as root or as a user in the docker group.
 set -euo pipefail
 cd "$(dirname "$0")"

@@ -16,9 +16,12 @@ Asked for by the owner. SRS section 1.2 lists production deployment as out of sc
 | Accounts, sessions, queue, limits | `codebridge/codebridge/server/` (`store.py`, `web.py`, `config.py`), `server_app.py` | Done; tested, also in a browser |
 | Project upload, a folder per user | `server/uploads.py`, `server/space.py`, `server/ui.py` | Done; tested, also in a browser |
 | Jobs in a separate worker, go on after a restart | `server/worker.py` | Done; tested without containers |
-| Isolated builds and tests | `sandbox/runner.py` (server mode), `sandbox/docker/` (image version 3) | Written; options tested, **not yet run in real containers** |
-| Installation | `codebridge/deploy/` | Written; **not yet installed anywhere** |
-| Test of the two lines above | `deploy/smoke_test.sh`, `.github/workflows/deploy-test.yml` | Runs when the branch `deploy` is pushed; not run yet |
+| Isolated builds and tests | `sandbox/runner.py` (server mode), `sandbox/docker/` (image version 3) | Done; a hostile test build on GitHub reached no internet, server, other container or users' files |
+| Installation | `codebridge/deploy/` | Works on fresh Ubuntu machines at GitHub (x86 and ARM). **No public server yet**: the owner picks the host (first choice: Azure for Students, no card) |
+| Test of the two lines above | `deploy/smoke_test.sh`, `.github/workflows/deploy-test.yml` | Passed on 28 Dec: banking seed 42, small, worker killed in the middle: 57/57 tests, 126/126 golden-master responses, 27/27 rules, published. Runs on every push to `deploy` |
+
+Not tested yet: the trained model inside the worker (it is not in git, so GitHub ran the rules only; its libraries load), a
+certificate for a real domain, and several people using it at once for a long time.
 
 The laptop version works as before: every server feature is behind `CODEBRIDGE_SERVER=1`.
 

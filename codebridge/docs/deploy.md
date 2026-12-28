@@ -14,6 +14,10 @@ One virtual machine with **8 GB of memory, 2 or more CPUs, 40 GB of disk**, Ubun
 Intel/AMD and ARM both work. Website hosts such as Streamlit Community Cloud, Hugging Face Spaces, Vercel or Render
 do not: CodeBridge has to start containers for the uploaded projects, and those hosts do not allow it.
 
+Without paying or giving a card: Azure for Students (needs a college e-mail; $100 of credit, and the server stops when
+it is used up). Choose Ubuntu 24.04 and a size with 2 CPUs and 8 GB, check the price shown there, and press **Stop** in
+the portal between demos so the credit lasts longer.
+
 In the provider's firewall open TCP ports **80** and **443** to everyone, and **22** (SSH) only to yourself if you can.
 
 Then install Docker 28 or newer on it: <https://docs.docker.com/engine/install/ubuntu/>
@@ -31,7 +35,7 @@ cd Code-Bridge/codebridge/deploy
 ./setup.sh codebridge.example.com      # or: ./setup.sh 203.0.113.7
 ```
 
-It writes the settings to `.env`, builds the images (15 to 30 minutes the first time), starts everything and prints the
+It writes the settings to `.env`, builds the images (3 minutes on GitHub's machines, longer on a small server), starts everything and prints the
 address and the **sign-up code**. Give both to your users; without the code nobody can create an account.
 
 ## 4. Copy the trained model (optional)
@@ -51,7 +55,7 @@ Then run `./setup.sh` on the server again. Without the model, migrations use the
 ```
 
 It signs up two test users, runs a build that tries to break out, migrates a project while the worker gets killed,
-restarts everything, and deletes the test users. The same check runs on GitHub (`.github/workflows/deploy-test.yml`).
+restarts everything, and deletes the test users. It takes about 3 minutes on GitHub's machines. The same check runs on GitHub (`.github/workflows/deploy-test.yml`).
 
 ## How it meets the requirements
 
