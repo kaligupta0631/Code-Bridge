@@ -31,7 +31,12 @@ A=smoke-a-$suffix; B=smoke-b-$suffix
 finish() {
     code=$?
     [ $code != 0 ] || code=$failed
-    [ $code = 0 ] || docker compose logs --tail 60 web worker maven-mirror caddy || true
+    if [ $code != 0 ]; then
+        echo "-- jobs"
+        docker compose exec -T worker sh -c 'cd "$CODEBRIDGE_DATA/logs" && tail -n 45 $(ls -t | head -2)' || true
+        echo "-- services"
+        docker compose logs --tail 60 web worker maven-mirror caddy || true
+    fi
     for u in "$A" "$B"; do
         echo "$u" | docker compose exec -T worker python -m codebridge.server.admin delete "$u" >/dev/null 2>&1 || true
     done

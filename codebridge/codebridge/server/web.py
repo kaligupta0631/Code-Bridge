@@ -12,7 +12,7 @@ from http.cookies import CookieError, SimpleCookie
 from urllib.parse import urlsplit
 
 from starlette.concurrency import run_in_threadpool
-from starlette.requests import Request
+from starlette.requests import HTTPConnection, Request
 from starlette.responses import HTMLResponse, PlainTextResponse, RedirectResponse
 from starlette.routing import Route
 
@@ -71,6 +71,9 @@ class RequireSession:
                 message = {**message, "headers": [*message.get("headers", []), *HEADERS]}
             await send(message)
 
+        if scope["type"] == "websocket" and not same_origin(HTTPConnection(scope)):
+            await receive()       # refused here: Streamlit would first look up its own address on the internet
+            return await send({"type": "websocket.close", "code": 4403})
         if scope["path"] not in PUBLIC:
             user = await run_in_threadpool(get_store().session_user, cookie_token(scope["headers"]))
             if user is None:
@@ -88,7 +91,7 @@ def client_ip(request: Request) -> str:
     return fwd or (request.client.host if request.client else "")
 
 
-def same_origin(request: Request) -> bool:
+def same_origin(request: HTTPConnection) -> bool:
     """A form on another site must not be able to sign someone in, up or out."""
     origin = request.headers.get("origin")
     return origin is None or urlsplit(origin).netloc == request.headers.get("host")

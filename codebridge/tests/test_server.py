@@ -452,6 +452,7 @@ def test_nothing_is_reachable_without_signing_in(client):
 
 
 def test_sign_up_sets_a_safe_cookie(client):
+    from starlette.websockets import WebSocketDisconnect
     form = {"name": "asha", "password": PW}
     assert "Wrong sign-up code" in client.post("/signup", data={**form, "code": "guess"}).text
     other = client.post("/signup", data={**form, "code": "let-me-in"}, headers={"origin": "https://evil.example"})
@@ -463,6 +464,9 @@ def test_sign_up_sets_a_safe_cookie(client):
     assert page.text == "the app" and page.headers["x-frame-options"] == "DENY"
     with client.websocket_connect("wss://codebridge.example/_stcore/stream") as sock:
         assert sock.receive_text() == "hello"
+    with pytest.raises(WebSocketDisconnect):                              # another site using the visitor's cookie
+        with client.websocket_connect("wss://codebridge.example/_stcore/stream", headers={"origin": "https://evil.example"}):
+            pass
     assert "let-me-in" not in client.get("/signup").text                  # the code is never sent to the browser
     bad = client.post("/login", data={"name": "<script>alert(1)</script>", "password": "x"})
     assert bad.status_code == 401 and "<script>" not in bad.text
