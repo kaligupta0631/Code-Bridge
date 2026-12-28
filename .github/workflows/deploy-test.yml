@@ -33,4 +33,11 @@ jobs:
       - uses: actions/checkout@v4
       - run: docker version && df -h / && free -m
       - run: bash setup.sh localhost
-      - run: bash smoke_test.sh
+      - run: set -o pipefail; bash smoke_test.sh 2>&1 | tee smoke.log
+      - name: Show the result without a sign-in
+        if: always()
+        run: |
+          if [ -f smoke.log ]; then
+              echo "::notice title=checks::$(grep -E '^(==|ok|FAIL|All|Some|  )' smoke.log | head -c 12000 | sed 's/%/%25/g' | sed ':a;N;$!ba;s/\n/%0A/g')"
+              echo "::notice title=end of log::$(tail -c 12000 smoke.log | sed 's/%/%25/g; s/\r//g' | sed ':a;N;$!ba;s/\n/%0A/g')"
+          fi

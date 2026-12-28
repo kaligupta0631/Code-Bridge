@@ -11,7 +11,8 @@ tmp=$(mktemp -d)
 curl_() { curl -sS --max-time 20 --resolve "$domain:443:127.0.0.1" --resolve "$domain:80:127.0.0.1" ${insecure:-} "$@"; }
 if [ "$domain" = localhost ]; then insecure=-k; fi      # a test on one machine: Caddy signs the certificate itself
 status() { curl_ -o /dev/null -w '%{http_code}' "$@" || true; }
-want() { if [ "$2" = "$3" ]; then echo "ok    $1"; else echo "FAIL  $1: expected $3, got $2"; exit 1; fi; }
+failed=0       # a failed check does not stop the others, so one run shows every problem
+want() { if [ "$2" = "$3" ]; then echo "ok    $1"; else echo "FAIL  $1: expected $3, got $2"; failed=1; fi; }
 inside() { local service=$1; shift; docker compose exec -T -e CODEBRIDGE_TASK=smoke "$service" python - "$@" < smoke_inside.py; }
 healthy() {
     for _ in $(seq 1 90); do
@@ -29,12 +30,14 @@ suffix=$(od -An -N3 -tx1 /dev/urandom | tr -d ' \n')
 A=smoke-a-$suffix; B=smoke-b-$suffix
 finish() {
     code=$?
+    [ $code != 0 ] || code=$failed
     [ $code = 0 ] || docker compose logs --tail 60 web worker maven-mirror caddy || true
     for u in "$A" "$B"; do
         echo "$u" | docker compose exec -T worker python -m codebridge.server.admin delete "$u" >/dev/null 2>&1 || true
     done
     rm -rf "$tmp"
-    if [ $code = 0 ]; then echo "All checks passed."; else echo "The check stopped at the FAIL line above."; fi
+    if [ $code = 0 ]; then echo "All checks passed."; else echo "Something failed: see the FAIL lines."; fi
+    exit $code
 }
 trap finish EXIT
 
@@ -58,18 +61,19 @@ want "the browser can talk to the backend" "$(socket -b "$tmp/$A" -H "Origin: ht
 want "other sites cannot use the session" "$(socket -b "$tmp/$A" -H 'Origin: https://evil.example')" 403
 
 echo "== inside"
-inside web web
-inside worker worker
-inside worker attack
+inside web web || failed=1
+inside worker worker || failed=1
+inside worker attack || failed=1
 
 echo "== a migration, with the worker killed in the middle"
-inside web start "$A"
-sleep 25
-docker compose kill -s KILL worker >/dev/null 2>&1
-docker compose up -d >/dev/null 2>&1
-healthy
-inside web finish "$A"
-inside web empty "$B"
+if inside web start "$A"; then
+    sleep 25
+    docker compose kill -s KILL worker >/dev/null 2>&1
+    docker compose up -d >/dev/null 2>&1
+    healthy
+    inside web finish "$A" || failed=1
+else failed=1; fi
+inside web empty "$B" || failed=1
 
 echo "== restart and backup"
 docker compose down >/dev/null 2>&1
