@@ -2,7 +2,11 @@
 
 `RequireSession` sits before Streamlit: without a valid session cookie no page, file, upload or websocket of the
 app is reachable. The cookie holds a random token, is HttpOnly (scripts in the page cannot read it), Secure and
-SameSite=Lax; the server keeps only its hash. No secret is ever sent to the browser."""
+SameSite=Lax; the server keeps only its hash. No secret is ever sent to the browser.
+
+Other websites must not use a visitor's session. The Origin header alone does not show that everywhere: GitHub
+Codespaces replaces Host and Origin with "localhost" on every request (docs/codespaces.md). So the app's websocket and
+uploads also need the page token, which is derived from the session and which only our own pages can read."""
 from __future__ import annotations
 
 import hmac
@@ -15,11 +19,12 @@ from starlette.concurrency import run_in_threadpool
 from starlette.requests import HTTPConnection, Request
 from starlette.responses import HTMLResponse, PlainTextResponse, RedirectResponse
 from starlette.routing import Route
+from streamlit.web.server.starlette.starlette_app_utils import decode_xsrf_token_string, generate_xsrf_token_string
 
 from .config import data_dir
 from .store import MIN_PASSWORD, Refused, Store
 
-COOKIE = "codebridge_session"
+PAGE_COOKIE = "_streamlit_xsrf"      # Streamlit's name: its page sends the value back with the websocket and uploads
 PUBLIC = {"/login", "/signup", "/healthz"}
 HEADERS = [(b"x-content-type-options", b"nosniff"), (b"x-frame-options", b"DENY"), (b"referrer-policy", b"same-origin"),
            (b"permissions-policy", b"camera=(), microphone=(), geolocation=()")]
@@ -46,6 +51,16 @@ def signup_code() -> str:
     return os.environ.get("CODEBRIDGE_SIGNUP_CODE", "")
 
 
+def secure_cookies() -> bool:
+    return os.environ.get("CODEBRIDGE_INSECURE_COOKIE") != "1"
+
+
+def session_cookie() -> str:
+    """Browsers accept a __Host- cookie only from this exact host, so a neighbour under the same domain (another
+    codespace, for example) cannot replace it with its own."""
+    return "__Host-codebridge_session" if secure_cookies() else "codebridge_session"
+
+
 def cookie_token(headers) -> str | None:
     for k, v in headers:
         if k.lower() == b"cookie":
@@ -53,9 +68,29 @@ def cookie_token(headers) -> str | None:
                 c = SimpleCookie(v.decode("latin-1"))
             except CookieError:
                 continue
-            if COOKIE in c:
-                return c[COOKIE].value
+            if session_cookie() in c:
+                return c[session_cookie()].value
     return None
+
+
+def page_token(session: str) -> bytes:
+    return hmac.digest(session.encode(), b"codebridge page token", "sha256")[:16]
+
+
+def with_page_token(headers, session: str) -> list:
+    """The request's headers with our page token in place of the browser's. Streamlit sets it as a cookie for its page
+    and compares uploads with it."""
+    pairs = [p.strip() for k, v in headers if k.lower() == b"cookie" for p in v.split(b";")]
+    pairs = [p for p in pairs if p and p.partition(b"=")[0].strip() != PAGE_COOKIE.encode()]
+    pairs.append(f"{PAGE_COOKIE}={generate_xsrf_token_string(page_token(session))}".encode())
+    return [(k, v) for k, v in headers if k.lower() != b"cookie"] + [(b"cookie", b"; ".join(pairs))]
+
+
+def from_our_page(scope, session: str) -> bool:
+    """Streamlit's page opens the websocket with the subprotocols "streamlit" and the value of its token cookie."""
+    sent = scope.get("subprotocols") or []
+    token = decode_xsrf_token_string(sent[1])[0] if len(sent) > 1 else None
+    return token is not None and hmac.compare_digest(token, page_token(session))
 
 
 class RequireSession:
@@ -75,14 +110,23 @@ class RequireSession:
             await receive()       # refused here: Streamlit would first look up its own address on the internet
             return await send({"type": "websocket.close", "code": 4403})
         if scope["path"] not in PUBLIC:
-            user = await run_in_threadpool(get_store().session_user, cookie_token(scope["headers"]))
+            token = cookie_token(scope["headers"])
+            user = await run_in_threadpool(get_store().session_user, token)
             if user is None:
                 if scope["type"] == "websocket":
                     await receive()                                   # websocket.connect
                     return await send({"type": "websocket.close", "code": 4401})
                 r = RedirectResponse("/login", 303) if scope["path"] == "/" else PlainTextResponse("Sign in first.", 401)
                 return await r(scope, receive, send_with_headers)
+            if scope["type"] == "websocket" and not from_our_page(scope, token):
+                await receive()
+                return await send({"type": "websocket.close", "code": 4403})
+            scope = {**scope, "headers": with_page_token(scope["headers"], token)}
         await self.app(scope, receive, send_with_headers)
+
+
+def behind_codespaces() -> bool:
+    return os.environ.get("CODEBRIDGE_CODESPACES") == "1"
 
 
 def client_ip(request: Request) -> str:
@@ -92,9 +136,15 @@ def client_ip(request: Request) -> str:
 
 
 def same_origin(request: HTTPConnection) -> bool:
-    """A form on another site must not be able to sign someone in, up or out."""
+    """A form on another site must not be able to sign someone in, up or out. Browsers say in Sec-Fetch-Site where a
+    request comes from, and pages cannot change it; older ones send only Origin."""
+    if request.headers.get("sec-fetch-site", "same-origin") not in ("same-origin", "none"):
+        return False
     origin = request.headers.get("origin")
-    return origin is None or urlsplit(origin).netloc == request.headers.get("host")
+    if origin is None:
+        return True
+    ours = {request.headers.get("host"), os.environ.get("CODEBRIDGE_DOMAIN")}
+    return urlsplit(origin).netloc in ours or (behind_codespaces() and urlsplit(origin).hostname == "localhost")
 
 
 def page(title: str, fields: str, below: str, error: str = "", status: int = 200) -> HTMLResponse:
@@ -125,8 +175,8 @@ def signup_page(error="", status=200):
 
 def signed_in(token: str) -> RedirectResponse:
     r = RedirectResponse("/", 303)
-    r.set_cookie(COOKIE, token, max_age=get_store().limits.session_days * 86400, httponly=True, samesite="lax",
-                 secure=os.environ.get("CODEBRIDGE_INSECURE_COOKIE") != "1")
+    r.set_cookie(session_cookie(), token, max_age=get_store().limits.session_days * 86400, httponly=True,
+                 samesite="lax", secure=secure_cookies())
     return r
 
 

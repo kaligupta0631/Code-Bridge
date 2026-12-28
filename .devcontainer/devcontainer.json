@@ -1,0 +1,18 @@
+// The server version of CodeBridge in a GitHub Codespace. Steps: codebridge/docs/codespaces.md
+{
+  "name": "CodeBridge server",
+  "image": "mcr.microsoft.com/devcontainers/base:ubuntu-24.04",
+  "features": {
+    // its own Docker, which starts one locked-down container for each build or test
+    "ghcr.io/devcontainers/features/docker-in-docker:4": {"moby": false}
+  },
+  "hostRequirements": {"cpus": 2, "memory": "8gb", "storage": "32gb"},
+  "forwardPorts": [8080],
+  "portsAttributes": {"8080": {"label": "CodeBridge", "onAutoForward": "silent"}},
+  "otherPortsAttributes": {"onAutoForward": "ignore"},
+  // setup.sh needs setfacl: GitHub's default permissions would let other programs read users' files
+  "onCreateCommand": "sudo apt-get update && sudo apt-get install -y acl || true",
+  // at every start: the first one builds everything, later ones take seconds
+  "postStartCommand": "bash codebridge/deploy/setup.sh",
+  "postAttachCommand": "bash codebridge/deploy/setup.sh show"
+}

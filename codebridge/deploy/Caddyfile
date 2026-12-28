@@ -1,5 +1,5 @@
 # HTTPS for the domain in .env; Caddy gets and renews the certificate and redirects http to https.
-{$CODEBRIDGE_DOMAIN} {
+{$CODEBRIDGE_SITE} {
 	encode zstd gzip
 	request_body {
 		max_size 25MB

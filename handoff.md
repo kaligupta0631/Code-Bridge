@@ -20,6 +20,13 @@ Asked for by the owner. SRS section 1.2 lists production deployment as out of sc
 | Installation | `codebridge/deploy/` | Works on fresh Ubuntu machines at GitHub (x86 and ARM). **No public server yet**: the owner picks the host (first choice: Azure for Students, no card) |
 | Test of the two lines above | `deploy/smoke_test.sh`, `.github/workflows/deploy-test.yml` | Passed on 28 Dec: banking seed 42, small, worker killed in the middle: 57/57 tests, 126/126 golden-master responses, 27/27 rules, published. Runs on every push to `deploy` |
 
+**GitHub Codespaces (28 Dec 2026):** the free way to show the full server version at a demo or the viva; not always on.
+Guide: `codebridge/docs/codespaces.md`. Files: `.devcontainer/devcontainer.json`, `deploy/compose.codespaces.yaml`,
+`deploy/setup.sh` (knows a codespace). GitHub's port forwarding replaces Host and Origin with `localhost`, so sign-in now
+also uses `Sec-Fetch-Site`, a `__Host-` session cookie, and a page token tied to the session. Tested in a browser behind a
+stand-in for that forwarding; the `codespace` job in `deploy-test.yml` builds the same machine and runs the smoke test.
+Still open: the first start in a real codespace, by the owner.
+
 Not tested yet: the trained model inside the worker (it is not in git, so GitHub ran the rules only; its libraries load), a
 certificate for a real domain, and several people using it at once for a long time.
 

@@ -428,14 +428,21 @@ def client(server, monkeypatch):
     from starlette.responses import PlainTextResponse
     from starlette.routing import Route, WebSocketRoute
     from starlette.testclient import TestClient
+    from streamlit.web.server.starlette.starlette_routes import _ensure_xsrf_cookie
     from codebridge.server import web
 
     async def ws(sock):
-        await sock.accept()
+        await sock.accept("streamlit")
         await sock.send_text("hello")
+
+    async def health(request):
+        r = PlainTextResponse("ok")
+        _ensure_xsrf_cookie(request, r)      # as Streamlit's own health route does
+        return r
     monkeypatch.setenv("CODEBRIDGE_SIGNUP_CODE", "let-me-in")
     inner = Starlette(routes=[*web.ROUTES, Route("/", lambda r: PlainTextResponse("the app")),
-                              Route("/media/x", lambda r: PlainTextResponse("a file")), WebSocketRoute("/_stcore/stream", ws)],
+                              Route("/media/x", lambda r: PlainTextResponse("a file")), Route("/_stcore/health", health),
+                              WebSocketRoute("/_stcore/stream", ws)],
                       middleware=[Middleware(web.RequireSession)])
     return TestClient(inner, base_url="https://codebridge.example", follow_redirects=False)
 
@@ -462,14 +469,68 @@ def test_sign_up_sets_a_safe_cookie(client):
     assert r.status_code == 303 and all(x in cookie for x in ("httponly", "secure", "samesite=lax"))
     page = client.get("/")
     assert page.text == "the app" and page.headers["x-frame-options"] == "DENY"
-    with client.websocket_connect("wss://codebridge.example/_stcore/stream") as sock:
+    assert "__host-" in cookie and "domain=" not in cookie                # no neighbour can replace it
+    ours = page_protocols(client)
+    with client.websocket_connect("wss://codebridge.example/_stcore/stream", ours) as sock:
         assert sock.receive_text() == "hello"
     with pytest.raises(WebSocketDisconnect):                              # another site using the visitor's cookie
-        with client.websocket_connect("wss://codebridge.example/_stcore/stream", headers={"origin": "https://evil.example"}):
+        with client.websocket_connect("wss://codebridge.example/_stcore/stream", ours, headers={"origin": "https://evil.example"}):
             pass
     assert "let-me-in" not in client.get("/signup").text                  # the code is never sent to the browser
     bad = client.post("/login", data={"name": "<script>alert(1)</script>", "password": "x"})
     assert bad.status_code == 401 and "<script>" not in bad.text
+
+
+def page_protocols(client) -> list[str]:
+    """What our page sends with the websocket: Streamlit's name and the token from its cookie."""
+    client.get("/_stcore/health")
+    return ["streamlit", client.cookies["_streamlit_xsrf"]]
+
+
+def test_behind_a_proxy_that_hides_the_address(client, server, monkeypatch):
+    """GitHub Codespaces sends every request with Host and Origin "localhost", also those another site caused."""
+    from starlette.websockets import WebSocketDisconnect
+    from streamlit.web.server.starlette.starlette_app_utils import generate_xsrf_token_string
+    form = {"name": "asha", "password": PW, "code": "let-me-in"}
+    seen = {"host": "localhost:8080", "origin": "https://localhost"}
+    assert client.post("/signup", data=form, headers=seen).status_code == 403            # only in a codespace
+    monkeypatch.setenv("CODEBRIDGE_CODESPACES", "1")
+    for site in ("same-site", "cross-site"):                                             # the browser still tells
+        assert client.post("/signup", data=form, headers={**seen, "sec-fetch-site": site}).status_code == 403
+    assert client.post("/signup", data=form, headers={**seen, "sec-fetch-site": "same-origin"}).status_code == 303
+
+    def connects(protocols, cookies=None) -> bool:
+        try:
+            with client.websocket_connect("wss://codebridge.example/_stcore/stream", protocols, headers={**seen, **(cookies or {})}):
+                return True
+        except WebSocketDisconnect:
+            return False
+    assert connects([*page_protocols(client), "an-earlier-session"])
+    made_up = generate_xsrf_token_string(b"0" * 16)
+    assert not connects([]) and not connects(["streamlit"]) and not connects(["streamlit", "x"])
+    assert not connects(["streamlit", made_up])
+    session = client.cookies["__Host-codebridge_session"]                # a neighbour can add this cookie, but not that one
+    assert not connects(["streamlit", made_up], {"cookie": f"__Host-codebridge_session={session}; _streamlit_xsrf={made_up}"})
+    server.sign_up("bela", PW)
+    assert client.post("/login", data={"name": "bela", "password": PW}, headers=seen).status_code == 303
+    assert client.cookies["__Host-codebridge_session"] != session
+    theirs = page_protocols(client)
+    client.cookies.set("__Host-codebridge_session", session, domain="codebridge.example", path="/")
+    assert not connects(theirs)                                          # one user's token does not fit another's session
+    assert connects(page_protocols(client))
+
+
+def test_limits_per_address_can_be_raised(tmp_path):
+    many = Store(tmp_path / "s.sqlite", Limits(signups_per_address=7, failures_per_address=2))
+    for i in range(7):
+        many.sign_up(f"user{i}", PW, "10.0.0.1")
+    with pytest.raises(Refused, match="Too many new accounts"):
+        many.sign_up("user7", PW, "10.0.0.1")
+    for _ in range(2):
+        with pytest.raises(Refused, match="Wrong"):
+            many.sign_in("user1", "wrong password", "10.0.0.1")
+    with pytest.raises(Refused, match="Too many attempts"):
+        many.sign_in("user2", PW, "10.0.0.1")
 
 
 # ---------------------------------------------------------------------------- two users in the app

@@ -362,7 +362,12 @@ def main(argv=None):
     # FR-E7 gate study
     gs = load(res / "gate_study.json")
     if gs:
-        write_csv(out / "gate_study_summary.csv", [{k: v for k, v in gs.items() if k not in ("comments", "by_reviewer")}])
+        write_csv(out / "gate_study_summary.csv", [
+            {"reviews_by": k, "decisions": x["decisions"], "reviewers": x["reviewers"],
+             "first_time_approval_rate": x["first_time_approval_rate"],
+             **{f"approval_gate{gate}": v for gate, v in x["first_time_approval_by_gate"].items()},
+             **{f"minutes_{m}": v for m, v in (x["minutes_per_review"] or {}).items() if m != "n"}}
+            for k, x in {"everyone": gs, **gs["by_group"]}.items()])
 
     # FR-M3 model
     me = load(ws / "eval/model-eval/summary.json")

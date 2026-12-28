@@ -29,6 +29,8 @@ class Limits:
     upload_files: int = 5000
     task_minutes: int = 45                 # a job is stopped after this long
     session_days: int = 7
+    signups_per_address: int = 5           # new accounts from one internet address
+    failures_per_address: int = 30         # wrong passwords or sign-up codes in 15 minutes
 
     @classmethod
     def from_env(cls) -> "Limits":

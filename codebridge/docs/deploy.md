@@ -1,7 +1,8 @@
 # Running CodeBridge for several users
 
 This puts CodeBridge on one Linux server, reachable at `https://<your domain>`. For one person on a laptop, use
-`streamlit run app.py` as before; nothing below is needed.
+`streamlit run app.py` as before; nothing below is needed. For a demo without a server, use
+[GitHub Codespaces](codespaces.md): free, no card, but not always on.
 
 ```
 browser --https--> caddy --> web --queue on disk--> worker --> one locked-down container per build or test
@@ -63,7 +64,7 @@ restarts everything, and deletes the test users. It takes about 3 minutes on Git
 |---|---|
 | Several users | Accounts with a user name and password. Jobs go through a queue that takes turns between users. |
 | Data survives a restart | Accounts, projects, jobs and gates are in `/srv/codebridge` on the server's disk. A job that a restart interrupts goes on from its last saved step. |
-| No secrets in the frontend | The app has no API keys. Passwords and session tokens are stored only as hashes, the session cookie cannot be read by scripts, and the browser never gets the sign-up code, server paths or error traces. |
+| No secrets in the frontend | The app has no API keys. Passwords and session tokens are stored only as hashes, the session cookie cannot be read by scripts or used by other websites, and the browser never gets the sign-up code, server paths or error traces. |
 | Uploaded code is safe | Each user has a private folder that only the app's own system user can open. Archives are checked (paths, links, size, number of files), and only source and text files are kept. |
 | Isolated execution | Uploaded code is only built and run in a new container per step: not root, no rights, no internet, a read-only copy of that one project, limits on memory, CPU, processes and time. |
 | Frontend talks to backend | The page (`web`) and the backend (`worker`) share a queue in the data folder. The browser uses one HTTPS address. |

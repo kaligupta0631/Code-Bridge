@@ -1,4 +1,5 @@
 """The review screen in app.py, driven the way a gate-study reviewer uses it (FR-O3, FR-O5, FR-E7)."""
+import json
 import sys
 from pathlib import Path
 
@@ -223,3 +224,30 @@ def test_a_run_that_fails_can_be_continued(app, monkeypatch):
     assert at.exception and "scanner crashed" in at.exception[0].message
     at = open_in_new_tab("study-01")                            # not locked: continues from the last saved step
     assert len(scans) == 2 and "gate 2" in at.info[0].value
+
+
+def test_the_study_reports_the_project_team_apart(tmp_path, monkeypatch):
+    def r(gate, ok, who, seconds, comment=""):
+        return {"gate": gate, "plan_revision": 1, "approved": ok, "reviewer": who, "seconds": seconds, "comment": comment}
+
+    saved = {"study-01": [r(1, True, "ann", 60), r(2, True, "ann", 120)],
+             "study-02": [r(1, True, "Owner", 6), r(2, True, "owner", 12)],
+             "study-03": [r(1, False, "bob", 60, "keep X.y"), r(1, True, "bobb", 60), r(2, True, "owner", 30)],
+             "study-04": []}
+    monkeypatch.setattr(gate_study, "build_graph", lambda: None)
+    monkeypatch.setattr(gate_study, "study_jobs", lambda g: [
+        {"thread_id": t, "project": t, "status": "published" if v else "waiting at gate 1"} for t, v in saved.items()])
+    monkeypatch.setattr(gate_study, "job_result", lambda g, cfg: {"reviews": saved[cfg["configurable"]["thread_id"]]})
+    monkeypatch.setattr(gate_study, "warn_outside", lambda g: None)
+    gate_study.main(["report", "--out", str(tmp_path), "--team", "OWNER", "--same", "bobb=bob"])
+    s = json.loads((tmp_path / "gate_study.json").read_text())
+    assert s["jobs"] == 4 and s["jobs_published_by"] == {"independent only": 1, "project team only": 1, "both": 1}
+    own, team = s["by_group"]["independent"], s["by_group"]["project team"]
+    assert (own["decisions"], own["reviewers"]) == (4, 2)                           # bob and bobb are one person
+    assert (team["decisions"], team["reviewers"]) == (3, 1)                         # Owner and owner, too
+    assert own["first_time_approval_rate"] == round(2 / 3, 4) and own["first_time_approval_by_gate"] == {"1": 0.5, "2": 1.0}
+    assert own["minutes_per_review"] == {"mean": 1.25, "median": 1.0, "max": 2.0, "n": 4}
+    assert s["first_time_approval_rate"] == round(5 / 6, 4) and s["comments"] == ["study-03 gate 1 (rejected): keep X.y"]
+    assert "bobb" in (tmp_path / "gate_study.csv").read_text()                      # the name as typed is kept
+    with pytest.raises(SystemExit, match="no decision by nobody"):
+        gate_study.report(tmp_path, team=["nobody"])

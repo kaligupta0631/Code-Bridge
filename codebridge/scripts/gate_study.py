@@ -14,6 +14,9 @@ to Gate 1 in the app's job store (workspace/checkpoints.sqlite). Nothing is appr
 - first-time approval rate: share of (job, gate) pairs whose first decision was an approval;
 - minutes per review: time from the gate being shown in the app to the decision (mean, median, max);
 - per reviewer, and the reviewers' comments. Writes gate_study.csv (one row per decision) and gate_study.json.
+`--team NAME ...` names reviewers who belong to the project team: their decisions are reported apart from the
+independent ones, because a developer approving their own tool is weaker evidence. `--same typo=name` counts two
+spellings as one person. The saved decisions are never changed.
 """
 from __future__ import annotations
 
@@ -86,36 +89,58 @@ def status() -> None:
     warn_outside(g)
 
 
-def report(out: Path) -> None:
+def figures(rows: list[dict], first: list[dict]) -> dict:
+    """Approval rate and review time of some decisions; `first` holds the first decision of each (job, gate)."""
+    ids = {id(r) for r in rows}
+    first = [r for r in first if id(r) in ids]
+    rate = lambda rs: round(sum(r["approved"] for r in rs) / len(rs), 4) if rs else None  # noqa: E731
+    timed = [r["seconds"] / 60 for r in rows if r.get("seconds") is not None]
+    by_gate = {gate: [r for r in rows if r["gate"] == gate and r.get("seconds") is not None] for gate in (1, 2)}
+    return {
+        "decisions": len(rows), "reviewers": len({r["counted_as"] for r in rows}),
+        "first_time_approval_rate": rate(first),
+        "first_time_approval_by_gate": {gate: rate([r for r in first if r["gate"] == gate]) for gate in (1, 2)},
+        "minutes_per_review": {"mean": round(statistics.mean(timed), 2), "median": round(statistics.median(timed), 2),
+                               "max": round(max(timed), 2), "n": len(timed)} if timed else None,
+        "minutes_per_review_by_gate": {gate: round(statistics.mean(r["seconds"] / 60 for r in x), 2)
+                                       for gate, x in by_gate.items() if x},
+    }
+
+
+def report(out: Path, team=(), same=None) -> None:
     g = build_graph()
-    rows = []
+    same = {k.casefold(): v for k, v in (same or {}).items()}
+    team = {n.casefold() for n in team}
+    rows, names = [], {}                            # names: one spelling per person, whatever the capitals
     for j in study_jobs(g):
         for r in job_result(g, job_config(j["thread_id"])).get("reviews", []):
-            rows.append({"job": j["thread_id"], "project": j["project"], **r})
+            who = same.get(r["reviewer"].casefold(), r["reviewer"])
+            who = names.setdefault(who.casefold(), who)
+            rows.append({"job": j["thread_id"], "project": j["project"], **r, "counted_as": who,
+                         "group": "project team" if who.casefold() in team else "independent"})
     warn_outside(g)
     if not rows:
         raise SystemExit("no gate decisions in the study jobs yet")
+    if unknown := team - {r["counted_as"].casefold() for r in rows}:
+        raise SystemExit(f"--team: no decision by {', '.join(sorted(unknown))}")
     first = {}
     for r in rows:                                  # reviews are kept in decision order
         first.setdefault((r["job"], r["gate"]), r)
-    timed = [r["seconds"] / 60 for r in rows if r.get("seconds") is not None]
+    first = list(first.values())
     by_reviewer = {}
     for r in rows:
-        by_reviewer.setdefault(r["reviewer"], []).append(r)
+        by_reviewer.setdefault(r["counted_as"], []).append(r)
+    groups = {j["thread_id"]: {r["group"] for r in rows if r["job"] == j["thread_id"]}
+              for j in study_jobs(g) if j["status"] == "published"}
     summary = {
-        "jobs": len(study_jobs(g)),
-        "jobs_published": sum(1 for j in study_jobs(g) if j["status"] == "published"),
-        "decisions": len(rows), "reviewers": len(by_reviewer),
-        "first_time_approval_rate": round(sum(r["approved"] for r in first.values()) / len(first), 4),
-        "first_time_approval_by_gate": {
-            gate: round(sum(r["approved"] for (j, gt), r in first.items() if gt == gate)
-                        / max(1, sum(1 for (j, gt) in first if gt == gate)), 4) for gate in (1, 2)},
-        "minutes_per_review": {"mean": round(statistics.mean(timed), 2), "median": round(statistics.median(timed), 2),
-                               "max": round(max(timed), 2), "n": len(timed)} if timed else None,
-        "minutes_per_review_by_gate": {gate: round(statistics.mean(x), 2) for gate in (1, 2)
-                                       if (x := [r["seconds"] / 60 for r in rows
-                                                 if r["gate"] == gate and r.get("seconds") is not None])},
-        "by_reviewer": {k: {"decisions": len(v), "approved": sum(r["approved"] for r in v)}
+        "jobs": len(study_jobs(g)), "jobs_published": len(groups),
+        "jobs_published_by": {"independent only": sum(x == {"independent"} for x in groups.values()),
+                              "project team only": sum(x == {"project team"} for x in groups.values()),
+                              "both": sum(len(x) == 2 for x in groups.values())},
+        **figures(rows, first),
+        "by_group": {k: figures(v, first) for k in ("independent", "project team")
+                     if (v := [r for r in rows if r["group"] == k])},
+        "by_reviewer": {k: {"group": v[0]["group"], "decisions": len(v), "approved": sum(r["approved"] for r in v)}
                         for k, v in sorted(by_reviewer.items())},
         "comments": [f"{r['job']} gate {r['gate']} ({'approved' if r['approved'] else 'rejected'}): {r['comment']}"
                      for r in rows if r.get("comment")],
@@ -139,13 +164,15 @@ def main(argv=None):
     sub.add_parser("status")
     r = sub.add_parser("report")
     r.add_argument("--out", type=Path, default=WS / "results")
+    r.add_argument("--team", nargs="*", default=[], metavar="NAME", help="reviewers who belong to the project team")
+    r.add_argument("--same", nargs="*", default=[], metavar="TYPO=NAME", help="two spellings of one reviewer")
     a = ap.parse_args(argv)
     if a.cmd == "prepare":
         prepare(a.count, a.sandbox, not a.no_maven)
     elif a.cmd == "status":
         status()
     else:
-        report(a.out)
+        report(a.out, a.team, dict(x.split("=", 1) for x in a.same))
 
 
 if __name__ == "__main__":

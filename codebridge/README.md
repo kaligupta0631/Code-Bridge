@@ -29,7 +29,7 @@ Optional: tick "Compile and run the characterization tests" if JDK 17+ and Maven
 
 ### For several users, on a server
 
-[docs/deploy.md](docs/deploy.md) puts CodeBridge on a Linux server with HTTPS, accounts, project upload, limits per user, and an isolated container for every build and test.
+[docs/deploy.md](docs/deploy.md) puts CodeBridge on a Linux server with HTTPS, accounts, project upload, limits per user, and an isolated container for every build and test. For a free online demo without a server, use [GitHub Codespaces](docs/codespaces.md).
 
 ### Command line
 

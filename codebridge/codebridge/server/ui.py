@@ -13,7 +13,7 @@ from .config import data_dir  # noqa: F401  (used by app.py)
 from .space import UserSpace
 from .store import ACTIVE, Refused, User
 from .uploads import unpack
-from .web import COOKIE, get_store
+from .web import get_store, session_cookie
 from .worker import alive, gate_key
 
 # agents after gate 1: they run the model, the builds and the sandbox
@@ -21,7 +21,7 @@ HEAVY = {"transformation", "security_scan", "test_sandbox"}
 
 
 def session_token() -> str | None:
-    return st.context.cookies.get(COOKIE)
+    return st.context.cookies.get(session_cookie())
 
 
 @st.cache_resource(max_entries=30, ttl="1h", show_spinner=False)

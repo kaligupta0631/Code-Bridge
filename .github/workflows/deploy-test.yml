@@ -37,3 +37,29 @@ jobs:
       - name: Show the result without a sign-in
         if: always()
         run: bash ci_notes.sh
+  codespace:       # the same steps GitHub Codespaces takes (.devcontainer, docs/codespaces.md), then a stop and a start
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      CLI: npx --yes @devcontainers/cli@0.92.0
+      AS_CODESPACE: >-
+        --workspace-folder . --remote-env CODESPACES=true --remote-env CODESPACE_NAME=test
+        --remote-env GITHUB_CODESPACES_PORT_FORWARDING_DOMAIN=app.github.dev
+    steps:
+      - uses: actions/checkout@v4
+      - run: set -o pipefail; $CLI up $AS_CODESPACE 2>&1 | tee codebridge/deploy/setup.log
+      - run: set -o pipefail; $CLI exec $AS_CODESPACE bash codebridge/deploy/smoke_test.sh 2>&1 | tee codebridge/deploy/smoke.log
+      - name: Stop it, start it, and look for the same settings and data
+        run: |
+          state='cd codebridge/deploy && sha256sum .env && sudo stat -c "%a %u %i %n" /workspaces/.codebridge/server.sqlite'
+          $CLI exec $AS_CODESPACE bash -c "$state" | tee before.txt
+          docker stop -t 30 $(docker ps -q --filter "label=devcontainer.local_folder=$PWD")
+          $CLI up $AS_CODESPACE
+          $CLI exec $AS_CODESPACE bash -c "$state" | diff before.txt -
+          $CLI exec $AS_CODESPACE curl -fsS --retry 60 --retry-delay 2 --retry-all-errors http://localhost:8080/healthz
+          $CLI exec $AS_CODESPACE bash -c 'bash codebridge/deploy/setup.sh show | grep test-8080.app.github.dev'
+          echo "::notice title=storage::$($CLI exec $AS_CODESPACE docker system df | tr -s ' ' | tr '\n' ';')"
+      - name: Show the result without a sign-in
+        if: always()
+        working-directory: codebridge/deploy
+        run: bash ci_notes.sh

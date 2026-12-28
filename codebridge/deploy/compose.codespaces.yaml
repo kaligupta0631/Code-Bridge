@@ -1,0 +1,10 @@
+# Added to compose.yaml by setup.sh in a GitHub Codespace (docs/codespaces.md). GitHub does the HTTPS and forwards
+# the public address to port 8080 here.
+services:
+  caddy:
+    ports: !override ["127.0.0.1:8080:8080"]
+    environment: {CODEBRIDGE_SITE: "http://:8080"}
+  web:
+    environment:
+      CODEBRIDGE_CODESPACES: "1"
+      CODEBRIDGE_DOMAIN: ${CODEBRIDGE_DOMAIN}

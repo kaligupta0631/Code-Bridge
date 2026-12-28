@@ -124,7 +124,8 @@ class Store:
         pw = hash_password(password)
         user = User(uuid.uuid4().hex, name)
         with self._write() as db:
-            self._throttle(db, f"signup:{ip}", 5, DAY, "Too many new accounts from this address today.")
+            self._throttle(db, f"signup:{ip}", self.limits.signups_per_address, DAY,
+                           "Too many new accounts from this address today.")
             if db.execute("SELECT count(*) FROM users").fetchone()[0] >= self.limits.max_users:
                 raise Refused("This server has reached its number of accounts. Ask its owner.")
             if db.execute("SELECT 1 FROM users WHERE name = ?", (name,)).fetchone():
@@ -142,7 +143,7 @@ class Store:
     def check_throttle(self, ip: str, name: str = "") -> None:
         wait = "Too many attempts. Wait 15 minutes, then try again."
         with self._write() as db:
-            self._throttle(db, f"ip:{ip}", 30, 900, wait)
+            self._throttle(db, f"ip:{ip}", self.limits.failures_per_address, 900, wait)
             if name:
                 self._throttle(db, f"user:{name.lower()}:{ip}", 8, 900, wait)
                 self._throttle(db, f"user:{name.lower()}", 60, 900, wait)

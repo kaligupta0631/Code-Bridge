@@ -9,9 +9,10 @@ comment, and the time between the gate appearing and your click. Nothing else is
 
 ## Before you start (the project owner does this)
 
-The laptop runs the app (`streamlit run app.py`) and has ten jobs waiting at Gate 1, named
-`study-01` to `study-10`. Review one job at a time, in any order. Plan for about 15 minutes per job,
-half of it waiting for the agents; reviewers can take turns.
+The laptop runs the app (`streamlit run app.py`) and has jobs waiting at Gate 1, named `study-01` to
+`study-16`. Review one job at a time, in any order. Plan for about 15 minutes per job, half of it waiting
+for the agents; reviewers can take turns. `study-11` to `study-16` are for reviewers outside the project
+team: the owner does not decide them.
 
 ## For each job
 
@@ -55,17 +56,18 @@ half of it waiting for the agents; reviewers can take turns.
 ## For the project owner
 
 ```powershell
-python scripts/gate_study.py prepare --count 10 --sandbox local
+python scripts/gate_study.py prepare --count 16 --sandbox local
 ```
 ```powershell
 python scripts/gate_study.py status
 ```
 ```powershell
-python scripts/gate_study.py report
+python scripts/gate_study.py report --team <names of the project team, as typed>
 ```
 
 `status` shows the decisions saved for each job: a finished job has at least 2. Decisions made on a study
 project in any other job are listed as "not counted".
 
 `report` writes `workspace/results/gate_study.csv` (one row per decision) and `gate_study.json`
-(first-time approval rate overall and per gate, minutes per review, decisions per reviewer, comments).
+(first-time approval rate overall and per gate, minutes per review, decisions per reviewer, comments). Decisions
+of the project team and of independent reviewers are reported apart.
