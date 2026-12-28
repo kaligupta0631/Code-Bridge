@@ -91,6 +91,11 @@ python training/evaluate_model.py --units 300 --projects 3 --resume   # held-out
 
 ## What was verified
 
+Dec 28, 2026 (gate-study review screen):
+
+- An opened job is no longer replaced by a project left in the picker; study jobs are listed first; the screen names the job and gate under review; a decision needs a reviewer name. `gate_study.py status` lists decisions made outside the study jobs, which are not counted.
+- Reviewer path rehearsed from gate 1 to publish on a separate job (logistics seed 408, small, hard): 56/56 tests, 121/121 golden-master responses, 28/28 business rules. `pytest tests`: 112 passed.
+
 Dec 25, 2026 (FR-T4: string-built SQL):
 
 - Rule T25 turns string-built queries (`"... = '" + x + "'"` on a `Statement`) into a `PreparedStatement` with bound parameters, on the rules' classes and the model's drafts alike (the model's units do not change).
@@ -154,7 +159,7 @@ Perfect scores on generated data are expected at this stage, because the analyse
 ## Not in the demo yet
 
 - The SCARF applications and an OpenRewrite baseline (not downloaded, owner's decision).
-- The gate study's reviews (the pack is ready: `scripts/gate_study.py prepare`).
+- The gate study's reviews (`study-01` to `study-10` are prepared and wait for reviewers).
 
 ## Layout
 

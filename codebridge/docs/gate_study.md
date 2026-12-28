@@ -15,27 +15,32 @@ half of it waiting for the agents; reviewers can take turns.
 
 ## For each job
 
-1. **Open the job.** In the sidebar, under **2. Migration jobs**, select a `study-NN` job that is
-   *waiting at gate 1*, then click **Open job**. Go to the **Migration pipeline** tab.
+1. **Open the job.** In the sidebar, under **2. Migration jobs**, the study jobs are at the top of the
+   **Job** list. Select a `study-NN` job that is *waiting at gate 1*, then click **Open job**. Go to the
+   **Migration pipeline** tab: a blue box must say **study-NN is waiting for your review at gate 1**.
+   Do not use *Start another migration job*. It creates a new job, and a review made there is not
+   part of the study.
 2. **Gate 1: the migration plan.** Check:
    - the classes to migrate and the target for each (for example, a DAO becomes a `@Repository`);
    - the **dead code to remove**: each method, with the reason it is thought to be unused. The
      **Analysis vs ground truth** tab shows dead code, smells and business rules if you want to check
      something.
 
-   Type your name. **Approve** if the plan is right. If something on the list should not be removed,
+   Type your name (without one, nothing is saved). **Approve** if the plan is right. If something on the
+   list should not be removed,
    **Reject** with a comment such as `keep OrderService.legacyAudit`. The planner then makes a new plan
    that keeps it, and you review that plan.
 3. **Wait** while the agents migrate, scan and test the code, and replay the app (about 7 minutes).
-4. **Gate 2: the migrated code.** Check:
+4. **Gate 2: the migrated code.** Scroll up to the blue box first: the page can open part-way down. Check:
    - the **diffs**: pick a file in the *Diff* list (lines starting with `-` were removed, `+` added);
    - **security**: dependency CVEs after the migration (and the change), and any code findings left open;
    - **tests**: business rules preserved, Maven test result, and the **golden master** (the old and
      new apps get the same HTTP requests; the rate is the share of identical answers);
    - the engine line: which classes the fine-tuned model drafted and which the rules wrote.
 
-   **Approve** to publish the migrated project, or **Reject** with a comment saying what is wrong
-   (the job goes back to the planner).
+   Type your name again, then **Approve** to publish the migrated project, or **Reject** with a comment
+   saying what is wrong (the job goes back to the planner).
+5. A green box says **study-NN is finished**. Only then open the next job.
 
 ## Please
 
@@ -57,6 +62,9 @@ python scripts/gate_study.py status
 ```powershell
 python scripts/gate_study.py report
 ```
+
+`status` shows the decisions saved for each job: a finished job has at least 2. Decisions made on a study
+project in any other job are listed as "not counted".
 
 `report` writes `workspace/results/gate_study.csv` (one row per decision) and `gate_study.json`
 (first-time approval rate overall and per gate, minutes per review, decisions per reviewer, comments).

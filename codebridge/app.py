@@ -43,6 +43,22 @@ def open_job(job: dict):
     st.rerun()
 
 
+def open_existing():
+    """Open the project picked in the sidebar. Runs on a change of the pick only: a pick left in the box must
+    not replace a job opened later."""
+    pick = ss.existing_project
+    if pick:
+        ss.project, ss.gt = pick, json.loads(Path(pick, "ground_truth.json").read_text())
+        for k in ("analysis", "score", "job", "result"):
+            ss.pop(k, None)
+
+
+def job_order(j: dict) -> tuple:
+    """Gate-study jobs first, the ones still to review on top; other jobs keep their order (newest first)."""
+    study = j["thread_id"].startswith("study-")
+    return (not study, study and j["status"] == "published", j["thread_id"] if study else "")
+
+
 st.title("CodeBridge")
 st.caption("Zero-LLM legacy Java EE generator with ground truth, plus a 9-agent LangGraph pipeline "
            "that migrates it to Spring Boot 3 behind two human review gates.")
@@ -64,21 +80,16 @@ with st.sidebar:
             ss.pop(k, None)
     existing = sorted(str(p) for p in (WS / "generated").glob("*-legacy-*") if p.is_dir())
     if existing:
-        pick = st.selectbox("Or open an existing project", [""] + existing)
-        if pick and pick != ss.get("project"):
-            ss.project = pick
-            ss.gt = json.loads(Path(pick, "ground_truth.json").read_text())
-            for k in ("analysis", "score", "job", "result"):
-                ss.pop(k, None)
+        st.selectbox("Or open an existing project", [""] + existing, key="existing_project", on_change=open_existing)
     st.divider()
     st.header("2. Migration jobs")
-    jobs = list_jobs(get_graph())
+    jobs = sorted(list_jobs(get_graph()), key=job_order)
     if jobs:
-        st.dataframe(pd.DataFrame([{"project": j["project"], "status": j["status"], "updated": j["updated"][:16],
-                                    "job": j["thread_id"][:8]} for j in jobs]), hide_index=True, height=180)
-        label = {f"{j['project']} | {j['status']} | {j['thread_id'][:8]}": j for j in jobs}
-        pick_job = st.selectbox("Job", list(label))
-        if st.button("Open job", width="stretch"):
+        st.dataframe(pd.DataFrame([{"job": j["thread_id"][:8], "status": j["status"], "project": j["project"],
+                                    "updated": j["updated"][:16]} for j in jobs]), hide_index=True, height=180)
+        label = {f"{j['thread_id'][:8]} | {j['status']} | {j['project']}": j for j in jobs}
+        pick_job = st.selectbox("Job", list(label), key="pick_job")
+        if st.button("Open job", width="stretch", key="open_job"):
             open_job(label[pick_job])
     else:
         st.caption("No saved jobs yet. Start one in the Migration pipeline tab.")
@@ -208,35 +219,51 @@ with tab_an:
 # ---------------------------------------------------------------------------- migration
 with tab_mig:
     graph = get_graph()
-    run_mvn = st.checkbox("Compile and run the characterization tests in the sandbox (needs JDK 17+ and Maven; "
-                          "about 1 minute the first time)", value=False)
-    sandbox = st.selectbox("Golden-master sandbox: record the legacy app, replay on the migrated app",
-                           ["off", "auto", "docker", "local"],
-                           help="docker: JDK 8 + Jetty and JDK 17 containers (2 GB each); local: this machine's "
-                                "JDK and Maven; auto: Docker if it is running. A few minutes per run.")
-    if st.button("Start migration job", type="primary"):
-        ss.job = job_config()
-        name = proj.name.replace("legacy", "modern")
-        with st.spinner("Agents running..."):
-            ss.result = graph.invoke({"project_dir": str(proj.resolve()),
-                                      "staging_dir": str((WS / "staging" / name).resolve()),
-                                      "output_dir": str((WS / "migrated" / name).resolve()),
-                                      "meta": m, "run_maven": run_mvn, "run_sandbox": sandbox, "events": []}, ss.job)
-    st.caption("Saved jobs, including those waiting at a gate, are listed in the sidebar (Migration jobs).")
+    at_gate = pending_interrupt(ss.result) if "result" in ss else None
+    # with a review waiting, a new job is out of the way: it would be another job, not the one to review
+    with st.expander("Start another migration job (not part of this review)") if at_gate else st.container():
+        run_mvn = st.checkbox("Compile and run the characterization tests in the sandbox (needs JDK 17+ and Maven; "
+                              "about 1 minute the first time)", value=False, key="run_maven")
+        sandbox = st.selectbox("Golden-master sandbox: record the legacy app, replay on the migrated app",
+                               ["off", "auto", "docker", "local"], key="run_sandbox",
+                               help="docker: JDK 8 + Jetty and JDK 17 containers (2 GB each); local: this machine's "
+                                    "JDK and Maven; auto: Docker if it is running. A few minutes per run.")
+        if st.button("Start migration job", type="secondary" if at_gate else "primary", key="start_job"):
+            ss.job = job_config()
+            name = proj.name.replace("legacy", "modern")
+            with st.spinner("Agents running..."):
+                ss.result = graph.invoke({"project_dir": str(proj.resolve()),
+                                          "staging_dir": str((WS / "staging" / name).resolve()),
+                                          "output_dir": str((WS / "migrated" / name).resolve()),
+                                          "meta": m, "run_maven": run_mvn, "run_sandbox": sandbox, "events": []}, ss.job)
+            st.rerun()
+        st.caption("Saved jobs, including those waiting at a gate, are listed in the sidebar (Migration jobs).")
     if "result" in ss:
         res = ss.result
         payload = pending_interrupt(res)
-        with st.expander("Agent log", expanded=True):
+        job_id = ss.job["configurable"]["thread_id"][:8]
+        if payload:
+            st.info(f"**{job_id}** is waiting for your review at **gate {payload['gate']}** of 2. Check the evidence "
+                    "below, type your name at the end of the page, then approve or reject.")
+        elif res.get("published"):
+            st.success(f"**{job_id}** is finished: both gates are decided and the project is published. "
+                       "Pick the next job in the sidebar.")
+        with st.expander("Agent log", expanded=not payload):
             st.dataframe(pd.DataFrame(res.get("events", [])), width="stretch", hide_index=True)
 
         # FR-O5: the reviewer's time runs from the first time this gate is shown in this session
         gate_key = (ss.job["configurable"]["thread_id"], payload["gate"] if payload else 0, len(res.get("events", [])))
+        gk = "-".join(map(str, gate_key))            # name and comment belong to one gate, never to the next one
         shown_at = ss.setdefault("gate_shown", {}).setdefault(gate_key, time.time()) if payload else None
 
         def resume(approved, who, comment):
             seconds = round(time.time() - shown_at, 1)
-            with st.spinner("Agents running..."):
-                ss.result = graph.invoke(Command(resume={"approved": approved, "reviewer": who or "reviewer",
+            if not who.strip():
+                st.error("Not saved: type your name or initials first, so the decision is recorded as yours.")
+                return
+            with st.spinner("Decision saved. The agents are running; this can take several minutes. "
+                            "Keep this tab open."):
+                ss.result = graph.invoke(Command(resume={"approved": approved, "reviewer": who.strip(),
                                                          "comment": comment, "seconds": seconds}), ss.job)
             st.rerun()
 
@@ -250,12 +277,12 @@ with tab_mig:
             if p["remove_dead_methods"]:
                 st.dataframe(pd.DataFrame(p["remove_dead_methods"])[["class", "method", "reason"]],
                              width="stretch", hide_index=True)
-            who = st.text_input("Reviewer name", key="g1who")
-            comment = st.text_input("Comment (to keep something, write e.g. `keep LegacyHelper.padLeft`)", key="g1c")
+            who = st.text_input("Reviewer name", key=f"who-{gk}")
+            comment = st.text_input("Comment (to keep something, write e.g. `keep LegacyHelper.padLeft`)", key=f"comment-{gk}")
             c1, c2 = st.columns(2)
-            if c1.button("Approve plan", type="primary"):
+            if c1.button("Approve plan", type="primary", key="approve"):
                 resume(True, who, comment)
-            if c2.button("Reject and re-plan"):
+            if c2.button("Reject and re-plan", key="reject"):
                 resume(False, who, comment)
         elif payload and payload["gate"] == 2:
             st.subheader("Human Gate 2: review the code diff, security scan and tests")
@@ -288,12 +315,12 @@ with tab_mig:
             d = st.selectbox("Diff", [x["legacy"] + "  ->  " + x["modern"] for x in payload["diffs"]])
             st.code(next(x["diff"] for x in payload["diffs"] if x["legacy"] + "  ->  " + x["modern"] == d),
                     language="diff")
-            who = st.text_input("Reviewer name", key="g2who")
-            comment = st.text_input("Comment", key="g2c")
+            who = st.text_input("Reviewer name", key=f"who-{gk}")
+            comment = st.text_input("Comment", key=f"comment-{gk}")
             c1, c2 = st.columns(2)
-            if c1.button("Approve and publish", type="primary"):
+            if c1.button("Approve and publish", type="primary", key="approve"):
                 resume(True, who, comment)
-            if c2.button("Reject (back to planner)"):
+            if c2.button("Reject (back to planner)", key="reject"):
                 resume(False, who, comment)
         elif res.get("published"):
             st.success(f"Published to {res['published']['dir']}")

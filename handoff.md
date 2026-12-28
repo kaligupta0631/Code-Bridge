@@ -17,7 +17,7 @@ submission stays 10 Mar 2027.
 | Gate timing and job list (FR-O5, FR-O8) | `reviews` in JobState with seconds per decision; job list in the app's sidebar | Done |
 | Realism, KS distances (FR-E4) | `scripts/realism.py` | Done |
 | Baselines and ablations (FR-E2, FR-E3) | `scripts/ablation.py` (configs `full`, `rules_only`, `model_only`, `no_risk`, `no_security`, `no_retries`; `JobState.ablate`), `--rescan-security` | Done (OpenRewrite not run), see below |
-| Gate study pack (FR-E7) | `scripts/gate_study.py prepare/status/report`, `codebridge/docs/gate_study.md` | Ready; reviews by classmates or the guide still to do |
+| Gate study pack (FR-E7) | `scripts/gate_study.py prepare/status/report`, `codebridge/docs/gate_study.md` | Ready; review screen fixed on 28 Dec (see below); 0 of 10 study jobs reviewed so far |
 | Charts and CSVs (FR-E8), experiments tab (FR-U4) | `scripts/report_figures.py` → `workspace/results/report/`, Experiments tab in `app.py` | Done |
 
 **DayTrader 7** (github.com/samisalkosuo/sample.daytrader7, a fork of WASdev/sample.daytrader7, kept in
@@ -89,14 +89,26 @@ before, 1.57 GB with int8). Medium projects repeat about 10 of their 125 units, 
 about 8%, not enough for PR3. PR3 with the model (medium projects) and PR5 memory stay as limits; both
 would need a new runtime (ONNX Runtime) or a pre-quantised model file, which means a new download.
 
+**28 Dec: gate study, review screen fixed.** The study has no counted reviews yet: `study-01` to `study-10`
+all wait at gate 1. On 25 Dec six decisions were made, but in three new jobs started from study-09's project
+(a9cbb39f, 7091dd18, 456918cc), 4 to 20 s each and with Maven off. They cover one project outside the study,
+so they are not counted. The screen caused it: a project left in the picker replaced the opened job, and
+"Start migration job" was the most visible button. In `app.py`, study jobs now come first in the list, an
+opened job stays open, a blue box names the job and gate, starting another job is folded away during a
+review, and a decision needs a reviewer name. `gate_study.py status` and `report` name decisions made outside
+the study jobs. The whole path was rehearsed on a separate job outside the study (logistics seed 408, small
+hard, own checkpoint file): gate 1 to gate 2 took about 8 minutes, 56/56 tests, 121/121 golden-master
+responses, 28/28 rules. New `tests/test_app.py`; `pytest tests`: 112 passed.
+
 **Not done, by the owner's decision.** The SCARF applications and OpenRewrite were not downloaded, so
 FR-E6 has one real application instead of three and FR-E2 has no OpenRewrite baseline. Both are listed as
 limits in the report.
 
 **Report and slides.** Drafted as Claude artifacts (private to the owner until shared): the report
 "CodeBridge final project report (draft)" and the deck "CodeBridge final presentation". Team names, roll
-numbers and the guide's name are placeholders to fill in. Two Phase-I references (Al-Kharabsheh 2019,
-Barkmann 2020) could not be found and are flagged in the draft.
+numbers and the guide's name are placeholders to fill in. On 28 Dec the
+Phase-I references were checked: 1, 4, 10, 25 and 27 do not exist as cited, and 3, 5, 8 and 26 have wrong
+details. The corrections are suggestions in the report draft, for the owner to accept or reject.
 
 ## 0-M4. M4 (Own model): what changed on 11–21 Dec 2026
 
@@ -565,5 +577,5 @@ Buffer: if M4 slips, skip the Qwen stretch model. If M5 slips, use one real app 
 - [x] M4: pairs exported, model trained on Kaggle (`training/kaggle_run.py all`), held-out results with `training/evaluate_model.py`, full pipeline run with the model.
 - [x] M5: DayTrader 7 through the pipeline (rules T14-T24, Docker tests on JDK 17), Java EE entry points, hand labels, gate timing, job list.
 - [x] M6: realism, diversity, rules-only/model-only baselines and ablations, charts and CSVs, Experiments tab, gate-study pack.
-- [ ] Gate study: 10 reviews by classmates or the guide (`scripts/gate_study.py`), then `report`.
-- [ ] Report and slides: fill in names and roll numbers, check references 1 and 4, edit and submit.
+- [ ] Gate study: classmates or the guide decide both gates of `study-01` to `study-10` (`codebridge/docs/gate_study.md`), then `scripts/gate_study.py report`.
+- [ ] Report and slides: fill in names and roll numbers, accept or reject the reference suggestions, edit and submit.

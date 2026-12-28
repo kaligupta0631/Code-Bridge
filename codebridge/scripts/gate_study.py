@@ -60,10 +60,30 @@ def study_jobs(g) -> list[dict]:
     return sorted((j for j in list_jobs(g) if j["thread_id"].startswith(PREFIX)), key=lambda j: j["thread_id"])
 
 
+def outside_reviews(g) -> list[tuple[str, str, int]]:
+    """Reviews of a study project made in another job (job, project, decisions): someone started a new job
+    instead of reviewing the prepared one. They are not part of the study and are never counted."""
+    projects = {j["project"] for j in study_jobs(g)}
+    found = []
+    for j in list_jobs(g):
+        if j["project"] in projects and not j["thread_id"].startswith(PREFIX):
+            n = len(job_result(g, job_config(j["thread_id"])).get("reviews", []))
+            if n:
+                found.append((j["thread_id"][:8], j["project"], n))
+    return found
+
+
+def warn_outside(g) -> None:
+    for job, project, n in outside_reviews(g):
+        print(f"not counted: {n} decision(s) on {project} in job {job}, which is not a study job")
+
+
 def status() -> None:
     g = build_graph()
     for j in study_jobs(g):
-        print(f"{j['thread_id']}  {j['project']:36s} {j['status']}")
+        n = len(job_result(g, job_config(j["thread_id"])).get("reviews", []))
+        print(f"{j['thread_id']}  {j['project']:36s} {j['status']:18s} {n} decision(s)")
+    warn_outside(g)
 
 
 def report(out: Path) -> None:
@@ -72,6 +92,7 @@ def report(out: Path) -> None:
     for j in study_jobs(g):
         for r in job_result(g, job_config(j["thread_id"])).get("reviews", []):
             rows.append({"job": j["thread_id"], "project": j["project"], **r})
+    warn_outside(g)
     if not rows:
         raise SystemExit("no gate decisions in the study jobs yet")
     first = {}
