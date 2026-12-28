@@ -30,6 +30,14 @@ flock -n 9 || { echo "Another setup is running. Waiting for it."; flock 9; }
 
 command -v docker >/dev/null || die "Docker is not installed. See https://docs.docker.com/engine/install/"
 docker compose version >/dev/null 2>&1 || die "the Docker Compose plugin is missing"
+if codespace; then      # after a restart Docker starts late, and its start script may stop it and try again
+    steady=0
+    for _ in $(seq 90); do
+        if docker info >/dev/null 2>&1; then steady=$((steady + 1)); else steady=0; fi
+        [ $steady -lt 3 ] || break
+        sleep 2
+    done
+fi
 docker info >/dev/null 2>&1 || die "cannot talk to Docker. Run this as root, or as a user in the docker group"
 major=$(docker version --format '{{.Server.Version}}' | cut -d. -f1)
 [ "$major" -ge 28 ] || die "Docker 28 or newer is needed for the sandbox networks (this is $major)"

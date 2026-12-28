@@ -51,6 +51,7 @@ jobs:
       - run: set -o pipefail; $CLI exec $AS_CODESPACE bash codebridge/deploy/smoke_test.sh 2>&1 | tee codebridge/deploy/smoke.log
       - name: Stop it, start it, and look for the same settings and data
         run: |
+          exec > >(tee codebridge/deploy/restart.log) 2>&1; set -x -o pipefail
           state='cd codebridge/deploy && sha256sum .env && sudo stat -c "%a %u %i %n" /workspaces/.codebridge/server.sqlite'
           $CLI exec $AS_CODESPACE bash -c "$state" | tee before.txt
           docker stop -t 30 $(docker ps -q --filter "label=devcontainer.local_folder=$PWD")
@@ -59,6 +60,7 @@ jobs:
           $CLI exec $AS_CODESPACE curl -fsS --retry 60 --retry-delay 2 --retry-all-errors http://localhost:8080/healthz
           $CLI exec $AS_CODESPACE bash -c 'bash codebridge/deploy/setup.sh show | grep test-8080.app.github.dev'
           echo "::notice title=storage::$($CLI exec $AS_CODESPACE docker system df | tr -s ' ' | tr '\n' ';')"
+          sleep 1
       - name: Show the result without a sign-in
         if: always()
         working-directory: codebridge/deploy
