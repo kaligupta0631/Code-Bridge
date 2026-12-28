@@ -48,7 +48,8 @@ half of it waiting for the agents; reviewers can take turns.
   reason is as useful as an approval.
 - Keep the timer honest. It starts when the gate appears and stops at your click. If you are
   interrupted while a gate is open, say so in the comment (for example `interrupted 5 min`).
-- Do not close the browser tab while the agents are running.
+- Leave the page open while the agents are running. If it was refreshed or closed by accident, open the same job
+  again: it shows the progress, and the review when it is ready. It does not start twice.
 - When you have finished your jobs, tell the project owner.
 
 ## For the project owner

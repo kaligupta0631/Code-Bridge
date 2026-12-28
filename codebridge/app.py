@@ -1,5 +1,6 @@
 """CodeBridge UI.   Run:  streamlit run app.py      (several users on a server: server_app.py, docs/deploy.md)"""
 import json
+import threading
 import time
 from pathlib import Path
 
@@ -44,6 +45,56 @@ def open_project(path) -> None:
         ss.pop(k, None)
 
 
+@st.cache_resource
+def running_jobs() -> dict:
+    """The jobs the agents are working on now, shared by every tab and device: {job id: staging folder}."""
+    return {"lock": threading.Lock(), "jobs": {}}
+
+
+def is_running(job: dict) -> bool:
+    return job["configurable"]["thread_id"] in running_jobs()["jobs"]
+
+
+def run_job(step, job: dict, staging: str, events: int) -> str | None:
+    """Run the agents and keep the result in ss.result. Returns None, or why nothing was started.
+
+    A script goes on after its page is refreshed or closed, so a job opened again could run twice, and two runs
+    delete each other's files. So one run per job and per staging folder, and only from the state this page
+    shows (`events` = its number of log lines): a gate decided elsewhere is not decided again."""
+    tid, now = job["configurable"]["thread_id"], running_jobs()
+    with now["lock"]:
+        busy = next((t for t, folder in now["jobs"].items() if t == tid or folder == staging), None)
+        if busy is None:
+            now["jobs"][tid] = staging
+    if busy == tid:
+        return "the agents are already working on this job, started in another tab or on another device."
+    if busy:
+        return f"the agents are working on **{busy[:8]}**, which uses the same project. Wait until it has finished."
+    try:
+        saved = job_result(local_graph(), job)
+        if len(saved.get("events", [])) != events:
+            ss.result = saved
+            return "this job has moved on in another tab or on another device. This page now shows its current state."
+        ss.result = local_graph().invoke(step, job)
+        return None
+    finally:
+        with now["lock"]:
+            del now["jobs"][tid]
+
+
+@st.fragment(run_every="4s")
+def progress(job: dict) -> None:
+    """The agent log while the agents work on a job, maybe for another tab; the review appears when they stop."""
+    running = is_running(job)                        # before the state is read, so a job that just ended is current
+    res = job_result(local_graph(), job)
+    if not running:
+        ss.result = res
+        st.rerun()
+    st.info(f"The agents are working on **{job['configurable']['thread_id'][:8]}**. This can take several minutes. "
+            "This page updates by itself, and opening the job again does not start it twice.")
+    st.dataframe(pd.DataFrame(res.get("events", [])), width="stretch", hide_index=True)
+
+
 def open_job(job: dict):
     """Open any saved job (FR-O8): its project, its state, and a job stopped mid-run continues."""
     if SERVER:
@@ -60,10 +111,12 @@ def open_job(job: dict):
         ss.pop(k, None)
     ss.project, ss.gt = job["project_dir"], json.loads(gt_file.read_text())
     ss.job = job_config(job["thread_id"])
-    with st.spinner("Loading job..."):
-        ss.result = job_result(graph, ss.job)
-        if pending_interrupt(ss.result) is None and job["next"]:
-            ss.result = graph.invoke(None, ss.job)   # stopped mid-run: continue from the last saved step
+    ss.result = job_result(graph, ss.job)
+    if pending_interrupt(ss.result) is None and job["next"]:
+        with st.spinner("This job had stopped. The agents continue from the last saved step; this can take several "
+                        "minutes."):
+            if why := run_job(None, ss.job, ss.result["staging_dir"], len(ss.result.get("events", []))):
+                ss.notice = f"Not started again: {why}"
     st.rerun()
 
 
@@ -83,6 +136,8 @@ def job_order(j: dict) -> tuple:
 st.title("CodeBridge")
 st.caption("Zero-LLM legacy Java EE generator with ground truth, plus a 9-agent LangGraph pipeline "
            "that migrates it to Spring Boot 3 behind two human review gates.")
+if "notice" in ss:
+    st.warning(ss.pop("notice"))
 
 # ---------------------------------------------------------------------------- sidebar
 with st.sidebar:
@@ -113,7 +168,10 @@ with st.sidebar:
     st.header("2. Migration jobs")
     jobs = sorted(me.jobs() if SERVER else list_jobs(get_graph()), key=job_order)
     if jobs:
-        st.dataframe(pd.DataFrame([{"job": j["thread_id"][:8], "status": j["status"], "project": j["project"],
+        busy = {} if SERVER else running_jobs()["jobs"]
+        st.dataframe(pd.DataFrame([{"job": j["thread_id"][:8],
+                                    "status": "running now" if j["thread_id"] in busy else j["status"],
+                                    "project": j["project"],
                                     "updated": j["updated"][:16]} for j in jobs]), hide_index=True, height=180)
         label = {f"{j['thread_id'][:8]} | {j['status']} | {j['project']}": j for j in jobs}
         pick_job = st.selectbox("Job", list(label), key="pick_job")
@@ -267,7 +325,7 @@ else:
 # ---------------------------------------------------------------------------- migration
 with tab["Migration pipeline"]:
     graph = get_graph()
-    running = SERVER and "job" in ss and me.running(ss.job)
+    running = "job" in ss and (me.running(ss.job) if SERVER else is_running(ss.job))
     if SERVER and "job" in ss:                       # the worker changes the job, so read it on every run
         ss.result = me.result(ss.job)
         if running:
@@ -276,6 +334,12 @@ with tab["Migration pipeline"]:
             st.error(last["message"])
             if st.button("Try again from the last saved step", key="continue_job") and me.resume(ss.job):
                 st.rerun()
+    elif running:
+        if ss.get("approve") or ss.get("reject"):    # clicked on a page that still showed the gate
+            st.warning("Your decision was not saved: this gate was already decided in another tab or on another device.")
+        progress(ss.job)
+    elif "result" in ss and pending_interrupt(ss.result) is None and not ss.result.get("published"):
+        ss.result = job_result(graph, ss.job)        # another tab's run may have ended since this page was drawn
     at_gate = pending_interrupt(ss.result) if "result" in ss and not running else None
     # with a review waiting, a new job is out of the way: it would be another job, not the one to review
     with st.expander("Start another migration job (not part of this review)") if at_gate else st.container():
@@ -296,13 +360,16 @@ with tab["Migration pipeline"]:
                 ss.job = job
                 st.rerun()
         elif clicked:
-            ss.job = job_config()
-            name = proj.name.replace("legacy", "modern")
+            job, name = job_config(), proj.name.replace("legacy", "modern")
+            staging = str((WS / "staging" / name).resolve())
             with st.spinner("Agents running..."):
-                ss.result = graph.invoke({"project_dir": str(proj.resolve()),
-                                          "staging_dir": str((WS / "staging" / name).resolve()),
-                                          "output_dir": str((WS / "migrated" / name).resolve()),
-                                          "meta": m, "run_maven": run_mvn, "run_sandbox": sandbox, "events": []}, ss.job)
+                why = run_job({"project_dir": str(proj.resolve()), "staging_dir": staging,
+                               "output_dir": str((WS / "migrated" / name).resolve()),
+                               "meta": m, "run_maven": run_mvn, "run_sandbox": sandbox, "events": []}, job, staging, 0)
+            if why:
+                ss.notice = f"Not started: {why}"
+            else:
+                ss.job = job
             st.rerun()
         st.caption("Saved jobs, including those waiting at a gate, are listed in the sidebar (Migration jobs).")
     if "result" in ss and not running:
@@ -315,6 +382,9 @@ with tab["Migration pipeline"]:
         elif res.get("published"):
             st.success(f"**{job_id}** is finished: both gates are decided and the project is published. "
                        "Pick the next job in the sidebar.")
+        elif not SERVER:
+            st.warning(f"**{job_id}** stopped before it finished. Open it again in the sidebar to continue from the "
+                       "last saved step.")
         with st.expander("Agent log", expanded=not payload):
             st.dataframe(pd.DataFrame(res.get("events", [])), width="stretch", hide_index=True)
 
@@ -335,7 +405,9 @@ with tab["Migration pipeline"]:
                 return
             with st.spinner("Decision saved. The agents are running; this can take several minutes. "
                             "Keep this tab open."):
-                ss.result = graph.invoke(Command(resume=decision), ss.job)
+                why = run_job(Command(resume=decision), ss.job, res["staging_dir"], len(res.get("events", [])))
+            if why:
+                ss.notice = f"Your decision was not saved: {why}"
             st.rerun()
 
         if payload and payload["gate"] == 1:
