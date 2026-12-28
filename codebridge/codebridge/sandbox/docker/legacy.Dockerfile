@@ -18,7 +18,10 @@ RUN mvn -q -B dependency:copy -Dartifact=org.eclipse.jetty:jetty-runner:${JETTY_
  && mvn -q -B dependency:copy -Dartifact=javax.ws.rs:jsr311-api:1.1.1 -DoutputDirectory=/opt/sandbox/jaxrs \
  && rm -rf /root/.m2/repository
 
-COPY run.sh /opt/sandbox/run.sh
-RUN sed -i 's/\r$//' /opt/sandbox/run.sh
+COPY run.sh mvn.sh mirror-settings.xml /opt/sandbox/
+RUN sed -i 's/\r$//' /opt/sandbox/*.sh
+# Server mode runs the container as this user (uid 10001, the owner of the data folder), not as root.
+RUN useradd --uid 10001 --create-home sandbox \
+ && mkdir -p /work /home/sandbox/.m2/repository && chown -R sandbox /work /home/sandbox/.m2
 EXPOSE 8080
 ENTRYPOINT ["sh", "/opt/sandbox/run.sh", "legacy"]

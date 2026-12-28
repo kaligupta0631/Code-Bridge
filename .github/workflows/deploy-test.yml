@@ -1,0 +1,36 @@
+# Installs the server version on a fresh Linux machine and checks it: isolation, restart, a full migration.
+# No secrets: the sign-up code is made up by setup.sh on that machine. The trained model is not in git, so
+# migrations use the rules here.
+name: deploy test
+on:
+  workflow_dispatch:
+  push:
+    branches: [deploy]
+permissions:
+  contents: read
+concurrency:
+  group: deploy-test-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  unit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults: {run: {working-directory: codebridge}}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: "3.12"}
+      - run: pip install -r deploy/requirements-server.txt pytest httpx
+      - run: python -m pytest -q tests
+  install:
+    strategy:
+      fail-fast: false
+      matrix: {os: [ubuntu-latest, ubuntu-24.04-arm]}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    defaults: {run: {working-directory: codebridge/deploy}}
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker version && df -h / && free -m
+      - run: bash setup.sh localhost
+      - run: bash smoke_test.sh

@@ -25,7 +25,8 @@ Requirements: `SRS.md`. Current state and milestones: `handoff.md` (both at the 
 ```bash
 pip install -r requirements.txt
 python -m pytest -q tests                                 # fast, no Java needed
-streamlit run app.py                                      # UI
+streamlit run app.py                                      # UI (one person)
+(cd deploy && ./setup.sh <domain> && ./smoke_test.sh)     # several users, on a Linux server: docs/deploy.md
 python cli.py generate --seed 42 --domain banking [--size small|medium|large] [--difficulty easy|moderate|hard]
 python cli.py analyze workspace/generated/banking-legacy-42
 python cli.py migrate workspace/generated/banking-legacy-42 [--maven] [--sandbox auto|docker|local] [--auto-approve]
@@ -75,6 +76,9 @@ codebridge/
                              docker_maven_test() runs a real project's tests on JDK 17
                docker/       legacy.Dockerfile, modern.Dockerfile, run.sh (built once, IMAGE_VERSION tag)
                replay.py, routes.py, check.py  golden master: record legacy, replay migrated, preservation rate
+  server/      the version for several users (docs/deploy.md): config.py limits, store.py accounts + sessions +
+               queue + quotas (SQLite), space.py a folder per user, uploads.py checks a .zip, web.py sign-in and
+               the check in front of Streamlit, ui.py what app.py shows only there, worker.py runs the jobs, admin.py
   tools.py     find_tool(): PMD_HOME / OSV_SCANNER / SEMGREP, PATH, then CODEBRIDGE_TOOLS (~/tools)
   transform/   rule_based.py rules T1..T13 and T25 (bound SQL parameters), apply_rules(), transform_project()
                members.py    class -> header + methods (the model's units), assemble(), canonical()
@@ -84,11 +88,12 @@ codebridge/
                              timers, resources -> Spring), support classes, manual/, compile_quarantine()
   pipeline/    graph.py      JobState, 9 agent nodes, gate1/gate2 interrupts, retry loop, publish,
                              SQLite checkpointer, list_jobs / job_result for resuming
-app.py, cli.py  UI (with the Experiments dashboard, FR-U4) and CLI
+app.py, cli.py  UI (with the Experiments dashboard, FR-U4) and CLI; server_app.py = app.py behind the sign-in
+deploy/         Dockerfile (web, worker), compose.yaml, Caddyfile, maven-mirror.conf, setup.sh, smoke_test.sh, backup.sh
 training/       export_pairs.py (member-level pairs), train_codet5_kaggle.py, kaggle_run.py, evaluate_model.py
 scripts/        batch_eval.py, make_dataset.py (FR-G13/15), release_check.py (FR-G14), real_eval.py (FR-E6),
                 realism.py (FR-E4), ablation.py (FR-E2/E3), gate_study.py (FR-E7), report_figures.py (FR-E8)
-docs/           gate_study.md: one-page sheet for the gate-study reviewers
+docs/           gate_study.md: one-page sheet for the gate-study reviewers; deploy.md: the server version
 ```
 
 Pipeline order: ingestion → comprehension → dependency_graph → risk_deadcode → planner → gate1 → transformation → security_scan → test_sandbox (retry to transformation up to 3 times) → documentation → gate2 → publish. Rejecting at either gate goes back to the planner.
@@ -106,6 +111,7 @@ Pipeline order: ingestion → comprehension → dependency_graph → risk_deadco
 - **External tools are optional.** PMD, OSV-Scanner and Semgrep are found by `codebridge/tools.py`; every caller falls back to built-in analysis and reports which source it used. The test suite sets `CODEBRIDGE_SCANNERS=off` (`tests/conftest.py`) and uses recorded tool output; never make a test depend on Java, PMD, network, Docker or the scanners.
 - **Golden master (FR-G11).** `generator/golden.py` writes `golden_master/seed.sql` and `golden_master/cases.json` (ordered HTTP cases with expected responses from the reference model; reads and operations first, writes last, each on its own row). It uses its own RNG, so other files do not change. A new endpoint or response format needs a case and a matching prediction; the Docker record step checks the predictions against the real legacy app (`legacy_vs_expected` must stay 100%).
 - **Sandbox.** Containers run one at a time, capped at 2 GB, ports on 127.0.0.1 only, project and seed mounted read-only. Change `docker/*` → bump `IMAGE_VERSION` in `runner.py`. Legacy recordings are cached in `workspace/sandbox/recordings` by project content hash. Migrated URLs differ (`/x.do` → `/x`, `/api/x` → `/x`); `routes.py` maps them for the replay and MIGRATION.md lists them.
+- **Server mode** (`CODEBRIDGE_SERVER=1`, set by `server_app.py`; the laptop version must keep working without it). The page never runs the pipeline: `Store.enqueue` queues a step and the worker runs it. Every path or job id from the browser goes through `UserSpace.project()` / the user check in `Store`. Anything that starts Maven or a project's code must go through `runner.maven()` or `running_app()`, which use a locked-down container when `CODEBRIDGE_ISOLATION=container` and fail rather than run on the server. Never show server paths, logs or traces in the page, and add a limit for every new expensive action. `docker/*` changes also need the new tag in `deploy/compose.yaml` (a test checks it).
 - **Checkpoints.** `build_graph()` uses SQLite at `CODEBRIDGE_CHECKPOINTS` (default `workspace/checkpoints.sqlite`); tests point it at a temp folder. Pass a checkpointer explicitly in tests that need isolation.
 - **Threshold smells.** `long_method` and `god_class` are defined by size (SRS FR-A7), so `threshold_smells()` records them from method markers and the class span rather than from markers. All other smells are injected with markers.
 - **Copy-paste smell** = 5 or more consecutive statements repeated verbatim inside one class (`CLONE_MIN_STATEMENTS`). Templates must not repeat 5 statements in a class by accident; cross-class JDBC boilerplate is intentionally out of scope.

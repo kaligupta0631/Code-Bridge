@@ -1,0 +1,8 @@
+# Only the app goes into the images: no settings, results, data or model weights.
+*
+!app.py
+!server_app.py
+!codebridge
+!deploy/requirements-server.txt
+**/__pycache__
+codebridge/evaluation/labels

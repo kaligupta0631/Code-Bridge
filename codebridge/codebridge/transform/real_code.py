@@ -28,9 +28,9 @@ from __future__ import annotations
 import difflib
 import re
 import shutil
-import subprocess
 from pathlib import Path
 
+from ..sandbox.runner import maven
 from .rule_based import SPRING_BOOT_VERSION, _clean, remove_spans
 
 JAKARTA_PACKAGES = (r"servlet|persistence|validation|inject|json|websocket|ejb|transaction(?!\.xa)|jms|enterprise|"
@@ -891,7 +891,7 @@ def compile_quarantine(out_dir: str | Path, res: dict, mvn: str, rounds: int = 1
     moved = []
     status, tail = "failed", ""
     for n in range(1, rounds + 1):
-        p = subprocess.run([mvn, "-q", "-B", "compile"], cwd=out_dir, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout)
+        p = maven(out_dir, "compile", timeout=timeout, mvn=mvn)
         if p.returncode == 0:
             status = "compiles"
             break

@@ -1,0 +1,105 @@
+# CodeBridge for several users. Start with ./setup.sh (docs/deploy.md); settings are in .env next to this file.
+#
+#   browser --https--> caddy --> web --queue on disk--> worker --> one locked-down container per build or test
+#                                                                     \--> maven-mirror --> Maven Central
+name: codebridge
+
+x-service: &service
+  restart: unless-stopped
+  read_only: true
+  tmpfs: [/tmp]
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  logging: {driver: json-file, options: {max-size: 10m, max-file: "3"}}
+
+x-settings: &settings
+  CODEBRIDGE_DATA: ${CODEBRIDGE_DATA:?run ./setup.sh first}
+  CODEBRIDGE_MAX_USERS: ${CODEBRIDGE_MAX_USERS:-100}
+  CODEBRIDGE_MIGRATIONS_PER_DAY: ${CODEBRIDGE_MIGRATIONS_PER_DAY:-5}
+  CODEBRIDGE_SERVER_MIGRATIONS_PER_DAY: ${CODEBRIDGE_SERVER_MIGRATIONS_PER_DAY:-40}
+  CODEBRIDGE_STARTS_PER_DAY: ${CODEBRIDGE_STARTS_PER_DAY:-20}
+  CODEBRIDGE_ACTIVE_JOBS: ${CODEBRIDGE_ACTIVE_JOBS:-1}
+  CODEBRIDGE_QUEUE_MAX: ${CODEBRIDGE_QUEUE_MAX:-20}
+  CODEBRIDGE_UPLOADS_PER_DAY: ${CODEBRIDGE_UPLOADS_PER_DAY:-20}
+  CODEBRIDGE_STORAGE_MB: ${CODEBRIDGE_STORAGE_MB:-300}
+  CODEBRIDGE_TASK_MINUTES: ${CODEBRIDGE_TASK_MINUTES:-45}
+
+services:
+  caddy:                       # HTTPS with an automatic certificate; the only service reachable from outside
+    <<: *service
+    image: caddy:2-alpine
+    cap_add: [NET_BIND_SERVICE]
+    ports: ["80:80", "443:443", "443:443/udp"]
+    environment:
+      CODEBRIDGE_DOMAIN: ${CODEBRIDGE_DOMAIN:?run ./setup.sh first}
+    volumes: ["./Caddyfile:/etc/caddy/Caddyfile:ro", "caddy_data:/data", "caddy_config:/config"]
+    networks: [edge, front]
+    depends_on: [web]
+
+  web:
+    <<: *service
+    build: {context: .., dockerfile: deploy/Dockerfile, target: web}
+    environment:
+      <<: *settings
+      CODEBRIDGE_SIGNUP_CODE: ${CODEBRIDGE_SIGNUP_CODE:?run ./setup.sh first}
+      STREAMLIT_BROWSER_SERVER_ADDRESS: ${CODEBRIDGE_DOMAIN}
+    volumes: ["${CODEBRIDGE_DATA}:${CODEBRIDGE_DATA}"]
+    mem_limit: 1500m
+    networks: [front]          # no internet, and no way to the worker or the sandbox containers
+
+  worker:
+    <<: *service
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+      target: worker
+      args: {WITH_MODEL: "${WITH_MODEL:-1}", WITH_SCANNERS: "${WITH_SCANNERS:-1}"}
+    environment:
+      <<: *settings
+      CODEBRIDGE_ISOLATION: container
+      CODEBRIDGE_MAVEN_MIRROR: codebridge-maven-mirror
+      CODEBRIDGE_SANDBOX_MEMORY: ${CODEBRIDGE_SANDBOX_MEMORY:-2g}
+      CODEBRIDGE_WORKERS: ${CODEBRIDGE_WORKERS:-1}
+      CODEBRIDGE_MODEL: /models/codebridge-codet5p-220m
+      HF_HUB_OFFLINE: "1"      # the model is a local folder; nothing is fetched or sent
+    volumes:
+      # Starts the sandbox containers. Access to this socket is as good as root on the server, so only the
+      # worker has it: it is not reachable from the internet and never runs users' code itself.
+      - /var/run/docker.sock:/var/run/docker.sock
+      # the same path inside and outside, because Docker itself mounts project folders into the sandbox
+      - ${CODEBRIDGE_DATA}:${CODEBRIDGE_DATA}
+      - ${CODEBRIDGE_MODELS:-../models}:/models:ro
+    group_add: ["${DOCKER_GID:?run ./setup.sh first}"]
+    mem_limit: 3g
+    networks: [back]
+    depends_on: [maven-mirror]
+    stop_grace_period: 30s
+
+  maven-mirror:                # the only thing a sandbox container can reach
+    <<: *service
+    image: nginxinc/nginx-unprivileged:stable-alpine
+    container_name: codebridge-maven-mirror
+    volumes: ["./maven-mirror.conf:/etc/nginx/conf.d/default.conf:ro", "maven_cache:/var/cache/nginx"]
+    mem_limit: 256m
+    networks: [back]
+
+  # Built by setup.sh, started by the worker for each build, test or app run. The tags must match
+  # codebridge/sandbox/runner.py (IMAGES).
+  sandbox-legacy:
+    profiles: [sandbox]
+    image: codebridge-sandbox-legacy:3
+    build: {context: ../codebridge/sandbox/docker, dockerfile: legacy.Dockerfile}
+  sandbox-modern:
+    profiles: [sandbox]
+    image: codebridge-sandbox-modern:3
+    build: {context: ../codebridge/sandbox/docker, dockerfile: modern.Dockerfile}
+
+networks:
+  edge: {}
+  front: {internal: true}
+  back: {}
+
+volumes:
+  caddy_data: {}
+  caddy_config: {}
+  maven_cache: {}

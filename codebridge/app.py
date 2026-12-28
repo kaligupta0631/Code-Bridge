@@ -1,4 +1,4 @@
-"""CodeBridge demo UI.   Run:  streamlit run app.py"""
+"""CodeBridge UI.   Run:  streamlit run app.py      (several users on a server: server_app.py, docs/deploy.md)"""
 import json
 import time
 from pathlib import Path
@@ -13,19 +13,43 @@ from codebridge.generator.generate import DEFAULT_DIFFICULTY, DEFAULT_SIZE, DIFF
 from codebridge.pipeline.graph import (Command, build_graph, job_config, job_result, list_jobs,
                                        pending_interrupt)
 from codebridge.sandbox.check import summary as golden_summary
+from codebridge.server import server_mode
 
 WS = Path("workspace")
 st.set_page_config(page_title="CodeBridge", layout="wide")
 ss = st.session_state
+SERVER = server_mode()      # several users: sign-in, a folder per user, jobs run by the worker
+if SERVER:
+    from codebridge.server import ui
+    me = ui.require_user()
+    WS = me.space.root
 
 
 @st.cache_resource
-def get_graph():
+def local_graph():
     """One graph for all sessions, checkpointed to workspace/checkpoints.sqlite (jobs survive a restart)."""
     return build_graph()
 
+
+def get_graph():
+    return me.graph() if SERVER else local_graph()
+
+
+def open_project(path) -> None:
+    """Show a project. An uploaded one has no ground truth (ss.gt is None)."""
+    path = me.space.project(path) if SERVER else Path(path)
+    gt_file = path / "ground_truth.json"
+    ss.project, ss.gt = str(path), json.loads(gt_file.read_text()) if gt_file.exists() else None
+    for k in ("analysis", "score", "job", "result"):
+        ss.pop(k, None)
+
+
 def open_job(job: dict):
     """Open any saved job (FR-O8): its project, its state, and a job stopped mid-run continues."""
+    if SERVER:
+        open_project(job["project_dir"])
+        ss.job = job_config(job["thread_id"])
+        st.rerun()
     gt_file = Path(job["project_dir"], "ground_truth.json")
     if not gt_file.exists():
         st.sidebar.warning(f"{job['project']} has no ground truth (a real project): continue it with "
@@ -46,11 +70,8 @@ def open_job(job: dict):
 def open_existing():
     """Open the project picked in the sidebar. Runs on a change of the pick only: a pick left in the box must
     not replace a job opened later."""
-    pick = ss.existing_project
-    if pick:
-        ss.project, ss.gt = pick, json.loads(Path(pick, "ground_truth.json").read_text())
-        for k in ("analysis", "score", "job", "result"):
-            ss.pop(k, None)
+    if ss.existing_project:
+        open_project(ss.existing_project)
 
 
 def job_order(j: dict) -> tuple:
@@ -65,7 +86,10 @@ st.caption("Zero-LLM legacy Java EE generator with ground truth, plus a 9-agent 
 
 # ---------------------------------------------------------------------------- sidebar
 with st.sidebar:
-    st.header("1. Generate a legacy project")
+    if SERVER:
+        me.account()
+        st.divider()
+    st.header("1. Choose a legacy project" if SERVER else "1. Generate a legacy project")
     seed = st.number_input("Seed", min_value=0, value=42, step=1)
     domain = st.selectbox("Domain", ["random"] + sorted(DOMAINS))
     size = st.selectbox("Size", list(SIZES), index=list(SIZES).index(DEFAULT_SIZE),
@@ -73,17 +97,21 @@ with st.sidebar:
     difficulty = st.selectbox("Difficulty", list(DIFFICULTIES), index=list(DIFFICULTIES).index(DEFAULT_DIFFICULTY),
                               help="moderate and hard add reflective calls, interfaces with several "
                                    "implementations, rules split into predicate methods and nested ifs")
-    if st.button("Generate", type="primary", width="stretch"):
+    if st.button("Generate", type="primary", width="stretch") and (not SERVER or me.allow("generate")):
         p, gt = generate(int(seed), WS / "generated", None if domain == "random" else domain, size, difficulty)
         ss.project, ss.gt = str(p), gt
         for k in ("analysis", "score", "job", "result"):
             ss.pop(k, None)
-    existing = sorted(str(p) for p in (WS / "generated").glob("*-legacy-*") if p.is_dir())
+    if SERVER and (uploaded := me.upload()):
+        open_project(uploaded)
+    existing = ([str(p) for p in me.space.projects()] if SERVER else
+                sorted(str(p) for p in (WS / "generated").glob("*-legacy-*") if p.is_dir()))
     if existing:
-        st.selectbox("Or open an existing project", [""] + existing, key="existing_project", on_change=open_existing)
+        st.selectbox("Or open an existing project", [""] + existing, key="existing_project", on_change=open_existing,
+                     format_func=(lambda p: Path(p).name) if SERVER else str)
     st.divider()
     st.header("2. Migration jobs")
-    jobs = sorted(list_jobs(get_graph()), key=job_order)
+    jobs = sorted(me.jobs() if SERVER else list_jobs(get_graph()), key=job_order)
     if jobs:
         st.dataframe(pd.DataFrame([{"job": j["thread_id"][:8], "status": j["status"], "project": j["project"],
                                     "updated": j["updated"][:16]} for j in jobs]), hide_index=True, height=180)
@@ -98,7 +126,8 @@ with st.sidebar:
                 "model; without one, the rule-based transformer runs.")
 
 # ---------------------------------------------------------------------------- experiments (FR-U4)
-REPORT = WS / "results" / "report"
+REPORT = (ui.data_dir() if SERVER else WS) / "results" / "report"
+SHOW_EXPERIMENTS = not SERVER or REPORT.exists()
 EXPERIMENTS = [  # (table, figures, title, how to produce it)
     ("analysis_scores.csv", ["fig_dead_code_f1.png", "fig_rule_recall_by_form.png"],
      "Analysis vs ground truth, baselines and the M1 analyzer (FR-E1, FR-E2)",
@@ -131,19 +160,32 @@ def experiments_view():
 
 
 if "project" not in ss:
-    tab_start, tab_exp0 = st.tabs(["Start", "Experiments"])
-    tab_start.info("Pick a seed and press **Generate** in the sidebar to start, or open a saved job.")
-    with tab_exp0:
-        experiments_view()
+    tabs = st.tabs(["Start"] + ["Experiments"] * SHOW_EXPERIMENTS)
+    tabs[0].info("Pick a seed and press **Generate** in the sidebar to start, "
+                 + ("upload a project, " if SERVER else "") + "or open a saved job.")
+    if SHOW_EXPERIMENTS:
+        with tabs[1]:
+            experiments_view()
     st.stop()
 
 proj, gt = Path(ss.project), ss.gt
-m = gt["meta"]
-tab_gen, tab_an, tab_mig, tab_exp = st.tabs(["Generated project", "Analysis vs ground truth", "Migration pipeline",
-                                             "Experiments"])
+m = gt["meta"] if gt else {}
+names = (["Generated project", "Analysis vs ground truth"] if gt else ["Project files"]) + ["Migration pipeline"]
+names += ["Experiments"] * SHOW_EXPERIMENTS
+tab = dict(zip(names, st.tabs(names, default="Migration pipeline" if SERVER and "job" in ss else None)))
+
+
+def show_files():
+    left, right = st.columns([1, 2])
+    files = sorted(p.relative_to(proj).as_posix() for p in proj.rglob("*") if p.is_file()
+                   and "target" not in p.parts and p.suffix in (".java", ".xml", ".sql", ".json"))
+    pick = left.radio if len(files) <= 200 else left.selectbox      # an uploaded project can have thousands
+    f = pick("Files", files, label_visibility="collapsed")
+    right.code(Path(proj, f).read_text(encoding="utf-8", errors="replace"), language=f.rsplit(".", 1)[1], line_numbers=True)
+
 
 # ---------------------------------------------------------------------------- generated project
-with tab_gen:
+def generated_view():
     c = st.columns(6)
     c[0].metric("Domain", m["domain"])
     c[1].metric("Lines of code", m["loc_main"])
@@ -155,12 +197,7 @@ with tab_gen:
         f"`{e['name']}` ({e['web_style']}" + (", JDBC in web class" if e.get("data_access") == "web_jdbc" else "") + ")"
         for e in m["entities"]) + f". Size: `{m.get('size', 'small')}`, difficulty: `{m.get('difficulty', 'easy')}`, naming style: `{m['naming_style']}`, "
                                   f"constants: `{m['constants_style']}`.")
-    left, right = st.columns([1, 2])
-    files = sorted(p.relative_to(proj).as_posix() for p in proj.rglob("*") if p.is_file()
-                   and "target" not in p.parts and p.suffix in (".java", ".xml", ".sql", ".json"))
-    f = left.radio("Files", files, label_visibility="collapsed")
-    lang = {"java": "java", "xml": "xml", "sql": "sql", "json": "json"}[f.rsplit(".", 1)[1]]
-    right.code(Path(proj, f).read_text(), language=lang, line_numbers=True)
+    show_files()
     with st.expander("Business rules in the ground truth"):
         st.dataframe(pd.DataFrame(gt["business_rules"])[["id", "entity", "statement", "formal", "outcome", "file",
                                                           "start_line", "end_line"]], width="stretch")
@@ -173,8 +210,9 @@ with tab_gen:
                                    for d in gt["dependencies"]]), width="stretch")
 
 # ---------------------------------------------------------------------------- analysis
-with tab_an:
-    if st.button("Run analysis and score it against the ground truth", type="primary"):
+def analysis_view():
+    if st.button("Run analysis and score it against the ground truth", type="primary") and (
+            not SERVER or me.allow("analysis")):
         with st.spinner("Parsing with tree-sitter and analysing..."):
             ss.analysis = analyze(proj)
             ss.score = score(ss.analysis, gt)
@@ -216,19 +254,48 @@ with tab_an:
                                         "lizard": an["lizard_cc"].get(f"{x['file']}:{x['start_line']}")}
                                        for x in an["methods"]]), width="stretch", hide_index=True)
 
+if gt:
+    with tab["Generated project"]:
+        generated_view()
+    with tab["Analysis vs ground truth"]:
+        analysis_view()
+else:
+    with tab["Project files"]:
+        st.caption("An uploaded project has no ground truth to score against. Its analysis is part of the plan at gate 1.")
+        show_files()
+
 # ---------------------------------------------------------------------------- migration
-with tab_mig:
+with tab["Migration pipeline"]:
     graph = get_graph()
-    at_gate = pending_interrupt(ss.result) if "result" in ss else None
+    running = SERVER and "job" in ss and me.running(ss.job)
+    if SERVER and "job" in ss:                       # the worker changes the job, so read it on every run
+        ss.result = me.result(ss.job)
+        if running:
+            me.progress(ss.job)
+        elif (last := me.task(ss.job)) and last["status"] == "failed":
+            st.error(last["message"])
+            if st.button("Try again from the last saved step", key="continue_job") and me.resume(ss.job):
+                st.rerun()
+    at_gate = pending_interrupt(ss.result) if "result" in ss and not running else None
     # with a review waiting, a new job is out of the way: it would be another job, not the one to review
     with st.expander("Start another migration job (not part of this review)") if at_gate else st.container():
-        run_mvn = st.checkbox("Compile and run the characterization tests in the sandbox (needs JDK 17+ and Maven; "
-                              "about 1 minute the first time)", value=False, key="run_maven")
-        sandbox = st.selectbox("Golden-master sandbox: record the legacy app, replay on the migrated app",
-                               ["off", "auto", "docker", "local"], key="run_sandbox",
-                               help="docker: JDK 8 + Jetty and JDK 17 containers (2 GB each); local: this machine's "
-                                    "JDK and Maven; auto: Docker if it is running. A few minutes per run.")
-        if st.button("Start migration job", type="secondary" if at_gate else "primary", key="start_job"):
+        if SERVER:
+            run_mvn = st.checkbox("Build and test the migrated project in an isolated container (takes a few minutes; for "
+                                  "generated projects the old and new app are compared too)", value=True, key="run_maven")
+        else:
+            run_mvn = st.checkbox("Compile and run the characterization tests in the sandbox (needs JDK 17+ and Maven; "
+                                  "about 1 minute the first time)", value=False, key="run_maven")
+            sandbox = st.selectbox("Golden-master sandbox: record the legacy app, replay on the migrated app",
+                                   ["off", "auto", "docker", "local"], key="run_sandbox",
+                                   help="docker: JDK 8 + Jetty and JDK 17 containers (2 GB each); local: this machine's "
+                                        "JDK and Maven; auto: Docker if it is running. A few minutes per run.")
+        clicked = st.button("Start migration job", type="secondary" if at_gate else "primary", key="start_job",
+                            disabled=running)
+        if clicked and SERVER:
+            if job := me.start(proj, run_mvn):
+                ss.job = job
+                st.rerun()
+        elif clicked:
             ss.job = job_config()
             name = proj.name.replace("legacy", "modern")
             with st.spinner("Agents running..."):
@@ -238,7 +305,7 @@ with tab_mig:
                                           "meta": m, "run_maven": run_mvn, "run_sandbox": sandbox, "events": []}, ss.job)
             st.rerun()
         st.caption("Saved jobs, including those waiting at a gate, are listed in the sidebar (Migration jobs).")
-    if "result" in ss:
+    if "result" in ss and not running:
         res = ss.result
         payload = pending_interrupt(res)
         job_id = ss.job["configurable"]["thread_id"][:8]
@@ -261,10 +328,14 @@ with tab_mig:
             if not who.strip():
                 st.error("Not saved: type your name or initials first, so the decision is recorded as yours.")
                 return
+            decision = {"approved": approved, "reviewer": who.strip(), "comment": comment, "seconds": seconds}
+            if SERVER:
+                if me.decide(ss.job, res, payload, decision):
+                    st.rerun()
+                return
             with st.spinner("Decision saved. The agents are running; this can take several minutes. "
                             "Keep this tab open."):
-                ss.result = graph.invoke(Command(resume={"approved": approved, "reviewer": who.strip(),
-                                                         "comment": comment, "seconds": seconds}), ss.job)
+                ss.result = graph.invoke(Command(resume=decision), ss.job)
             st.rerun()
 
         if payload and payload["gate"] == 1:
@@ -277,7 +348,7 @@ with tab_mig:
             if p["remove_dead_methods"]:
                 st.dataframe(pd.DataFrame(p["remove_dead_methods"])[["class", "method", "reason"]],
                              width="stretch", hide_index=True)
-            who = st.text_input("Reviewer name", key=f"who-{gk}")
+            who = st.text_input("Reviewer name", me.user.name if SERVER else "", key=f"who-{gk}")
             comment = st.text_input("Comment (to keep something, write e.g. `keep LegacyHelper.padLeft`)", key=f"comment-{gk}")
             c1, c2 = st.columns(2)
             if c1.button("Approve plan", type="primary", key="approve"):
@@ -315,7 +386,7 @@ with tab_mig:
             d = st.selectbox("Diff", [x["legacy"] + "  ->  " + x["modern"] for x in payload["diffs"]])
             st.code(next(x["diff"] for x in payload["diffs"] if x["legacy"] + "  ->  " + x["modern"] == d),
                     language="diff")
-            who = st.text_input("Reviewer name", key=f"who-{gk}")
+            who = st.text_input("Reviewer name", me.user.name if SERVER else "", key=f"who-{gk}")
             comment = st.text_input("Comment", key=f"comment-{gk}")
             c1, c2 = st.columns(2)
             if c1.button("Approve and publish", type="primary", key="approve"):
@@ -323,7 +394,8 @@ with tab_mig:
             if c2.button("Reject (back to planner)", key="reject"):
                 resume(False, who, comment)
         elif res.get("published"):
-            st.success(f"Published to {res['published']['dir']}")
+            if not SERVER:
+                st.success(f"Published to {res['published']['dir']}")
             st.download_button("Download migrated Spring Boot project (.zip)",
                                Path(res["published"]["zip"]).read_bytes(),
                                file_name=Path(res["published"]["zip"]).name)
@@ -332,5 +404,6 @@ with tab_mig:
                 st.dataframe(pd.DataFrame(res["reviews"]), width="stretch", hide_index=True)
             st.markdown(res["docs"]["markdown"])
 
-with tab_exp:
-    experiments_view()
+if SHOW_EXPERIMENTS:
+    with tab["Experiments"]:
+        experiments_view()

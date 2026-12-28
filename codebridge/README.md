@@ -27,6 +27,10 @@ The browser opens at http://localhost:8501. Then:
 
 Optional: tick "Compile and run the characterization tests" if JDK 17+ and Maven are installed. The first run downloads Spring Boot from Maven Central (about 1 minute).
 
+### For several users, on a server
+
+[docs/deploy.md](docs/deploy.md) puts CodeBridge on a Linux server with HTTPS, accounts, project upload, limits per user, and an isolated container for every build and test.
+
 ### Command line
 
 ```bash

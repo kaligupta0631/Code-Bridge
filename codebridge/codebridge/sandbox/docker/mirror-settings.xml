@@ -1,0 +1,12 @@
+<!-- Server mode: sandbox containers have no internet. All downloads go through the maven-mirror container,
+     which only serves Maven Central. -->
+<settings>
+  <mirrors>
+    <mirror>
+      <id>codebridge-mirror</id>
+      <mirrorOf>*</mirrorOf>
+      <url>http://maven-mirror:8081/maven2</url>
+      <blocked>false</blocked>
+    </mirror>
+  </mirrors>
+</settings>

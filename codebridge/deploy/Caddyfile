@@ -1,0 +1,12 @@
+# HTTPS for the domain in .env; Caddy gets and renews the certificate and redirects http to https.
+{$CODEBRIDGE_DOMAIN} {
+	encode zstd gzip
+	request_body {
+		max_size 25MB
+	}
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		-Server
+	}
+	reverse_proxy web:8501
+}

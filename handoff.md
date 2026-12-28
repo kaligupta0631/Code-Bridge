@@ -7,6 +7,21 @@ was finished, and 21 Dec 2026 again for M5 (real code) and M6 (experiments).
 New target (owner's decision, 21 Dec 2026): finish the project before 30 Dec 2026. Formal final
 submission stays 10 Mar 2027.
 
+## Server version for several users (28 Dec 2026, branch `deploy`)
+
+Asked for by the owner. SRS section 1.2 lists production deployment as out of scope, so this is an extra. Guide: `codebridge/docs/deploy.md`.
+
+| Part | Where | Status |
+| --- | --- | --- |
+| Accounts, sessions, queue, limits | `codebridge/codebridge/server/` (`store.py`, `web.py`, `config.py`), `server_app.py` | Done; tested, also in a browser |
+| Project upload, a folder per user | `server/uploads.py`, `server/space.py`, `server/ui.py` | Done; tested, also in a browser |
+| Jobs in a separate worker, go on after a restart | `server/worker.py` | Done; tested without containers |
+| Isolated builds and tests | `sandbox/runner.py` (server mode), `sandbox/docker/` (image version 3) | Written; options tested, **not yet run in real containers** |
+| Installation | `codebridge/deploy/` | Written; **not yet installed anywhere** |
+| Test of the two lines above | `deploy/smoke_test.sh`, `.github/workflows/deploy-test.yml` | Runs when the branch `deploy` is pushed; not run yet |
+
+The laptop version works as before: every server feature is behind `CODEBRIDGE_SERVER=1`.
+
 ## 0. M5 (Real code) and M6 (Experiments): what changed on 21 Dec 2026
 
 | Deliverable | Where | Status |

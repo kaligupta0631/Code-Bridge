@@ -6,6 +6,11 @@ Local (fallback): the same steps on this machine's JDK and Maven, with the Jetty
 jars fetched into the local Maven repository.
 
 Both load the app's own schema.sql and then the golden-master seed.sql into a fresh H2 file database.
+
+Server mode (CODEBRIDGE_ISOLATION=container, see docs/deploy.md): users upload projects, so building or
+testing one means running a stranger's code. Then every Maven call and every app runs in a container that
+is locked down (not root, no capabilities, read-only project, no internet, own network), and nothing ever
+falls back to this machine's JDK. Downloads go through the maven-mirror container (Maven Central only).
 """
 from __future__ import annotations
 
@@ -24,10 +29,11 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 DOCKER_DIR = Path(__file__).parent / "docker"
-IMAGE_VERSION = "2"   # bump when a Dockerfile or run.sh changes
+IMAGE_VERSION = "3"   # bump when a Dockerfile or run.sh changes
 IMAGES = {"legacy": f"codebridge-sandbox-legacy:{IMAGE_VERSION}", "modern": f"codebridge-sandbox-modern:{IMAGE_VERSION}"}
 DOCKERFILES = {"legacy": "legacy.Dockerfile", "modern": "modern.Dockerfile"}
-MEMORY, CPUS = "2g", "2"
+MEMORY, CPUS = os.environ.get("CODEBRIDGE_SANDBOX_MEMORY", "2g"), os.environ.get("CODEBRIDGE_SANDBOX_CPUS", "2")
+SANDBOX_USER = "10001:10001"
 JETTY = "org.eclipse.jetty:jetty-runner:9.4.57.v20241219"
 H2 = "com.h2database:h2:2.2.224"
 JERSEY = [f"com.sun.jersey:{a}:1.19.4" for a in ("jersey-core", "jersey-server", "jersey-servlet")] + [
@@ -81,10 +87,17 @@ def local_available() -> bool:
     return bool(shutil.which("java") and _mvn())
 
 
+def isolated() -> bool:
+    """Server mode: project code runs in locked-down containers only, never on this machine."""
+    return os.environ.get("CODEBRIDGE_ISOLATION") == "container"
+
+
 def pick_mode(mode: str = "auto") -> str | None:
     """The runner to use, or None when neither Docker nor a local JDK with Maven is there."""
     if mode not in MODES:
         raise ValueError(f"unknown sandbox mode {mode!r}; use one of {', '.join(MODES)}")
+    if isolated():
+        return "docker" if docker_available() else None
     if mode in ("auto", "docker") and docker_available():
         return "docker"
     if mode in ("auto", "local") and local_available():
@@ -147,11 +160,133 @@ def docker_run_command(kind: str, name: str, project: Path, gm_dir: Path, m2: Pa
 def docker_maven_test(project: str | Path, timeout: int = 1500) -> subprocess.CompletedProcess:
     """`mvn test` on the migrated code's target JDK (17) in the modern image, capped like the app runs.
     The project is the staging copy (output), mounted read-write for target/; the Maven repository is shared."""
+    if isolated():
+        return maven(project, "test", timeout=timeout)
     ensure_image("modern")
     return _run(["docker", "run", "--rm", "--memory", MEMORY, "--memory-swap", MEMORY, "--cpus", CPUS,
                  "--mount", f"type=bind,src={Path(project).resolve()},dst=/work",
                  "--mount", f"type=bind,src={maven_repo().resolve()},dst=/root/.m2/repository",
                  "-w", "/work", "--entrypoint", "mvn", IMAGES["modern"], "-q", "-B", "test"], timeout=timeout)
+
+
+# ----------------------------------------------------------------------------
+# server mode: locked-down containers
+# ----------------------------------------------------------------------------
+def _task_label() -> str:
+    return f"codebridge.task={os.environ.get('CODEBRIDGE_TASK', 'none')}"
+
+
+def _docker(*args: str, timeout: int = 60) -> str:
+    p = _run(["docker", *args], timeout=timeout)
+    if p.returncode != 0:
+        raise SandboxError(f"docker {args[0]} {args[1] if len(args) > 1 else ''} failed: {p.stderr.strip()[:300]}")
+    return p.stdout.strip()
+
+
+def locked_options(net: str) -> list[str]:
+    """Options of every container that runs project code in server mode."""
+    task = os.environ.get("CODEBRIDGE_TASK", "none")
+    return ["--network", net, "--label", _task_label(), "--user", SANDBOX_USER, "--cap-drop", "ALL",
+            "--security-opt", "no-new-privileges", "--pids-limit", "512", "--ulimit", "fsize=1073741824",
+            "--memory", MEMORY, "--memory-swap", MEMORY, "--cpus", CPUS,
+            "--log-driver", "json-file", "--log-opt", "max-size=4m", "--log-opt", "max-file=1",
+            "-e", "MAVEN_ARGS=-s /opt/sandbox/mirror-settings.xml",
+            # one Maven repository per task: a build can never change a library another user's build loads
+            "--mount", f"type=volume,src=codebridge-m2-{task},dst=/home/sandbox/.m2/repository,"
+                       f"volume-label={_task_label()}"]
+
+
+@contextmanager
+def _private_network(name: str, join_self: bool = False):
+    """A network for one container, without internet or access to the host. Only the Maven mirror is on it, and
+    this worker when it has to send requests to the app."""
+    mirror = os.environ.get("CODEBRIDGE_MAVEN_MIRROR")
+    if not mirror:
+        raise SandboxError("server mode needs CODEBRIDGE_MAVEN_MIRROR (the Maven mirror container's name)")
+    members = [mirror] + ([os.environ.get("CODEBRIDGE_WORKER_CONTAINER") or socket.gethostname()] if join_self else [])
+    _docker("network", "create", "--internal", "--label", _task_label(),
+            "-o", "com.docker.network.bridge.gateway_mode_ipv4=isolated", name)   # the host has no address on it
+    try:
+        for m in members:
+            _docker("network", "connect", *(["--alias", "maven-mirror"] if m == mirror else []), name, m)
+        yield name
+    finally:
+        for m in members:
+            _run(["docker", "network", "disconnect", "-f", name, m], timeout=60)
+        _run(["docker", "network", "rm", name], timeout=60)
+
+
+def cleanup(task: str | None = None) -> None:
+    """Remove what a task (or, without one, any earlier task) left behind: containers, networks, volumes."""
+    flt = "label=codebridge.task" + (f"={task}" if task else "")
+    for ls, rm in ((["ps", "-aq"], ["rm", "-f"]), (["network", "ls", "-q"], ["network", "rm"]),
+                   (["volume", "ls", "-q"], ["volume", "rm", "-f"])):
+        ids = _run(["docker", *ls, "--filter", flt], timeout=60).stdout.split()
+        if ls[0] == "network":
+            for i in ids:
+                for c in _run(["docker", "network", "inspect", "-f", "{{range $k, $v := .Containers}}{{$k}} {{end}}", i],
+                              timeout=60).stdout.split():
+                    _run(["docker", "network", "disconnect", "-f", i, c], timeout=60)
+        if ids:
+            _run(["docker", *rm, *ids], timeout=120)
+
+
+def maven(project: str | Path, *goals: str, timeout: int = 900, mvn: str | None = None) -> subprocess.CompletedProcess:
+    """`mvn -q -B <goals>` on a project. Normally this machine's Maven; in server mode a locked-down JDK 17
+    container that works on a copy, so the project folder gets nothing back except the test counts."""
+    if not isolated():
+        return _run([mvn or _mvn() or "mvn", "-q", "-B", *goals], timeout=timeout, cwd=project)
+    ensure_image("modern")
+    name = f"codebridge-mvn-{uuid.uuid4().hex[:8]}"
+    with _private_network(name):
+        try:
+            _docker("run", "-d", "--name", name, *locked_options(name),
+                    "--mount", f"type=bind,src={Path(project).resolve()},dst=/project,readonly",
+                    "--entrypoint", "sh", IMAGES["modern"], "/opt/sandbox/mvn.sh", *goals, timeout=120)
+            try:
+                rc = int(_docker("wait", name, timeout=timeout))
+            except subprocess.TimeoutExpired:
+                rc = 124
+            q = _run(["docker", "logs", name], timeout=60)
+        finally:
+            _run(["docker", "rm", "-f", name], timeout=60)
+    out, _, rest = q.stdout.partition("@@SUREFIRE\n")
+    counts = [ln for ln in rest.partition("@@END")[0].splitlines() if re.match(r"Tests run: \d+, Failures: \d+", ln)]
+    reports = Path(project) / "target" / "surefire-reports"
+    shutil.rmtree(reports, ignore_errors=True)
+    if counts:
+        reports.mkdir(parents=True)
+        (reports / "sandbox.txt").write_text("\n".join(counts))
+    err = q.stderr + (f"\nstopped: no result within {timeout} s" if rc == 124 else "")
+    return subprocess.CompletedProcess(["mvn", *goals], rc, out, err)
+
+
+@contextmanager
+def _isolated_app(kind: str, project: Path, gm_dir: Path, log=print):
+    ensure_image(kind, log)
+    name = f"codebridge-{kind}-{uuid.uuid4().hex[:8]}"
+
+    def logs() -> str:
+        q = _run(["docker", "logs", name], timeout=60)
+        return digest(q.stdout + q.stderr)
+
+    def alive() -> bool:
+        return _run(["docker", "inspect", "-f", "{{.State.Running}}", name], timeout=30).stdout.strip() == "true"
+
+    with _private_network(name, join_self=True):
+        try:
+            _docker("run", "-d", "--name", name, *locked_options(name),
+                    "--mount", f"type=bind,src={Path(project).resolve()},dst=/project,readonly",
+                    "--mount", f"type=bind,src={Path(gm_dir).resolve()},dst=/gm,readonly", IMAGES[kind], timeout=120)
+            base = f"http://{name}:8080"          # by name on the private network, no port on the host
+            log(f"{kind} app building and starting in an isolated container ({IMAGES[kind]})")
+            try:
+                wait_http(base + "/", BUILD_TIMEOUT + START_TIMEOUT, alive)
+            except SandboxError as ex:
+                raise SandboxError(f"{kind} app did not start: {ex}", logs()) from None
+            yield App(kind, "docker", base, logs)
+        finally:
+            _run(["docker", "rm", "-f", name], timeout=60)
 
 
 @contextmanager
@@ -289,6 +424,8 @@ def running_app(kind: str, project: str | Path, gm_dir: str | Path, mode: str, l
     """Build and start `project` (kind legacy|modern) with the seed in gm_dir; yields an App."""
     if kind not in IMAGES:
         raise ValueError(f"kind must be legacy or modern, not {kind!r}")
-    runner = _docker_app if mode == "docker" else _local_app
+    if isolated() and mode != "docker":
+        raise SandboxError("server mode never runs a project outside a container")
+    runner = _isolated_app if isolated() else _docker_app if mode == "docker" else _local_app
     with runner(kind, Path(project), Path(gm_dir), log) as app:
         yield app

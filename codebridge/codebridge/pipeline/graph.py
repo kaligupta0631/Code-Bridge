@@ -35,7 +35,7 @@ from ..analysis.analyzers import (build_call_graph, business_rules, dead_code, e
                                   risk_ranking, smells)
 from ..analysis.javaparse import ingest
 from ..sandbox.check import golden_check, summary as golden_summary
-from ..sandbox.runner import docker_available, docker_maven_test
+from ..sandbox.runner import docker_available, docker_maven_test, isolated, maven
 from ..security.scanners import code_scan, dependency_scan
 from ..transform.model_transformer import compile_check, load_model, model_installed, unload_model
 from ..transform.real_code import KIND_LAYER, KIND_TARGET, RENAMED_TYPES, classify, common_package, compile_quarantine, transform_real_project
@@ -319,6 +319,8 @@ def _mvn() -> str:
 
 
 def _maven_available():
+    if isolated():
+        return docker_available()   # server mode: Maven runs in a container, never on this machine
     try:
         out = subprocess.run([_mvn(), "-v"], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60)
         m = re.search(r"Java version: (\d+)", out.stdout)
@@ -354,8 +356,7 @@ def test_sandbox_agent(s: JobState):
         proc = docker_maven_test(s["staging_dir"])
         res["maven_runtime"] = "JDK 17 (Docker)"
     elif s.get("run_maven") and _maven_available():
-        proc = subprocess.run([_mvn(), "-q", "-B", "test"], cwd=s["staging_dir"], capture_output=True, text=True, encoding="utf-8", errors="replace",
-                              timeout=900)
+        proc = maven(s["staging_dir"], "test", mvn=_mvn())
     else:
         proc = None
     if proc is not None:

@@ -28,12 +28,12 @@ from __future__ import annotations
 import difflib
 import os
 import re
-import subprocess
 import time
 from dataclasses import dataclass
 from pathlib import Path
 
 from ..analysis.javaparse import _PARSER
+from ..sandbox.runner import maven
 from .members import assemble, class_name, units
 
 DEFAULT_DIR = Path(__file__).resolve().parents[2] / "models" / "codebridge-codet5p-220m"
@@ -320,8 +320,7 @@ def compile_check(out_dir: str | Path, legacy_dir: str | Path, res: dict, mvn: s
     for n in range(1, rounds + 1):
         if not pending:
             break
-        p = subprocess.run([mvn, "-q", "-B", "compile"], cwd=out_dir, capture_output=True, text=True, encoding="utf-8", errors="replace",
-                           timeout=timeout)
+        p = maven(out_dir, "compile", timeout=timeout, mvn=mvn)
         if p.returncode == 0:
             return {"status": "passed", "rounds": n, "reverted": reverted}
         errs = _error_files(out_dir, p.stdout + p.stderr)

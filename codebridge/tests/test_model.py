@@ -129,7 +129,7 @@ def test_compile_check_puts_the_rules_back_for_classes_that_do_not_compile(proje
             return subprocess.CompletedProcess(cmd, 1, err, "")
         return subprocess.CompletedProcess(cmd, 0, "", "")
 
-    monkeypatch.setattr(mt.subprocess, "run", fake_run)
+    monkeypatch.setattr(subprocess, "run", fake_run)
     used = res["model"]["model_used"]
     cc = mt.compile_check(out, project["proj"], res, "mvn")
     assert cc == {"status": "passed", "rounds": 2, "reverted": [bad]}
