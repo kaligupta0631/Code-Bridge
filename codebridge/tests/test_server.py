@@ -456,6 +456,7 @@ def test_nothing_is_reachable_without_signing_in(client):
         with client.websocket_connect("/_stcore/stream"):
             pass
     assert client.get("/healthz").text == "ok"
+    assert client.head("/login").status_code == 200 and client.head("/signup").status_code == 200   # not a failed sign-in
 
 
 def test_sign_up_sets_a_safe_cookie(client):

@@ -54,10 +54,18 @@ jobs:
           exec > >(tee codebridge/deploy/restart.log) 2>&1; set -x -o pipefail
           state='cd codebridge/deploy && sha256sum .env && sudo stat -c "%a %u %i %n" /workspaces/.codebridge/server.sqlite'
           $CLI exec $AS_CODESPACE bash -c "$state" | tee before.txt
+          # GitHub does this to /workspaces when a codespace restarts
+          $CLI exec $AS_CODESPACE sudo chown -R vscode /workspaces/.codebridge
           docker stop -t 30 $(docker ps -q --filter "label=devcontainer.local_folder=$PWD")
           $CLI up $AS_CODESPACE
           $CLI exec $AS_CODESPACE bash -c "$state" | diff before.txt -
           $CLI exec $AS_CODESPACE curl -fsS --retry 60 --retry-delay 2 --retry-all-errors http://localhost:8080/healthz
+          # saving works again: a wrong password is counted (401), not an error (500)
+          $CLI exec $AS_CODESPACE curl -sS -o /dev/null -w '%{http_code}\n' -d name=nobody -d password=x http://localhost:8080/login | grep 401
+          # an update reaches the running service
+          echo '# updated' >> codebridge/codebridge/server/config.py
+          $CLI exec $AS_CODESPACE bash codebridge/deploy/setup.sh | tail -n 12
+          for s in web worker; do $CLI exec $AS_CODESPACE bash -c "cd codebridge/deploy && docker compose exec -T $s tail -n 1 /app/codebridge/server/config.py" | grep '# updated'; done
           $CLI exec $AS_CODESPACE bash -c 'bash codebridge/deploy/setup.sh show | grep test-8080.app.github.dev'
           echo "::notice title=storage::$($CLI exec $AS_CODESPACE docker system df | tr -s ' ' | tr '\n' ';')"
           sleep 1

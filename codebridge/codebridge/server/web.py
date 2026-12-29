@@ -181,7 +181,7 @@ def signed_in(token: str) -> RedirectResponse:
 
 
 async def login(request: Request):
-    if request.method == "GET":
+    if request.method != "POST":
         return login_page()
     if not same_origin(request):
         return PlainTextResponse("Wrong origin.", 403)
@@ -195,7 +195,7 @@ async def login(request: Request):
 
 
 async def signup(request: Request):
-    if request.method == "GET":
+    if request.method != "POST":
         return signup_page()
     if not same_origin(request):
         return PlainTextResponse("Wrong origin.", 403)

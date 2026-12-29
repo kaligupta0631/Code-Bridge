@@ -67,6 +67,8 @@ data=$(value CODEBRIDGE_DATA)
 as_root() { if [ "$(id -u)" -eq 0 ]; then "$@"; else sudo "$@"; fi; }
 as_root install -d -m 700 -o 10001 -g 10001 "$data"      # only the app's own user can read users' code
 if command -v setfacl >/dev/null; then as_root setfacl -b -k "$data"; fi      # and no inherited exceptions to that
+# When a codespace restarts, GitHub gives every file under /workspaces to its own user: take the data back
+if codespace; then as_root chown -R 10001:10001 "$data"; fi
 
 models=$(value CODEBRIDGE_MODELS); models=${models:-../models}
 mkdir -p "$models"
