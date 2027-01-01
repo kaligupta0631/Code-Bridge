@@ -40,6 +40,7 @@ from ..security.scanners import code_scan, dependency_scan
 from ..transform.model_transformer import compile_check, load_model, model_installed, unload_model
 from ..transform.real_code import KIND_LAYER, KIND_TARGET, RENAMED_TYPES, classify, common_package, compile_quarantine, transform_real_project
 from ..transform.rule_based import transform_project
+from .feedback import read_comments
 
 MAX_RETRIES = 3
 
@@ -159,12 +160,11 @@ TARGET = {"model": "unchanged POJO", "util": "plain helper (dead methods removed
 
 def planner_agent(s: JobState):
     risk = s["risk"]
-    feedback = " ".join(filter(None, [(s.get("gate1") or {}).get("comment"), (s.get("gate2") or {}).get("comment")]))
-    keep = set(re.findall(r"keep\s+([A-Za-z_][\w.]*)", feedback, flags=re.I))
+    keep, answers = read_comments(s.get("reviews") or [], risk, [c["name"] for c in s["ingestion"]["class_list"]])
     dead_classes = [d for d in risk["dead_code"]["dead_classes"] if d["class"] not in keep]
     dead_methods = [d for d in risk["dead_code"]["dead_methods"]
                     if f"{d['class']}.{d['method']}" not in keep and d["class"] not in keep]
-    dead_branches = risk["dead_code"]["dead_branches"]
+    dead_branches = [d for d in risk["dead_code"]["dead_branches"] if d["class"] not in keep]
     dead_cls_names = {d["class"] for d in dead_classes}
     rank = {r["class"]: r for r in risk["ranking"]}
     steps = []
@@ -178,7 +178,7 @@ def planner_agent(s: JobState):
     # leaves first (models, helpers), entry points last; inside a layer, lowest risk first
     steps.sort(key=lambda x: (LAYER_ORDER.get(x["layer"], 9), x["risk_score"]))
     plan = {"steps": steps, "remove_dead_classes": dead_classes, "remove_dead_methods": dead_methods,
-            "remove_dead_branches": dead_branches, "kept_by_reviewer": sorted(keep),
+            "remove_dead_branches": dead_branches, "kept_by_reviewer": sorted(keep), "feedback": answers,
             "target": ("Spring Boot 3.3.5, Java 17, javax -> jakarta, container services mapped to Spring "
                        "(real project: classes kept, not rewritten into controllers)" if s["meta"].get("real") else
                        "Spring Boot 3.3.5, Java 17, javax -> jakarta, constructor injection"),
@@ -186,7 +186,9 @@ def planner_agent(s: JobState):
     return {"plan": plan, "events": ev("Migration Planner",
                                        f"plan v{plan['revision']}: {len(steps)} classes, remove "
                                        f"{len(dead_classes)} classes + {len(dead_methods)} methods"
-                                       + (f"; keeping {', '.join(sorted(keep))} per reviewer" if keep else ""))}
+                                       + (f"; keeping {', '.join(sorted(keep))} per reviewer" if keep else "")
+                                       + (f"; {len(answers)} reviewer comment(s) answered in the plan"
+                                          if answers else ""))}
 
 
 def duration(seconds) -> str:

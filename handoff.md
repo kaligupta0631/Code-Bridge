@@ -42,7 +42,7 @@ The laptop version works as before: every server feature is behind `CODEBRIDGE_S
 | Gate timing and job list (FR-O5, FR-O8) | `reviews` in JobState with seconds per decision; job list in the app's sidebar | Done |
 | Realism, KS distances (FR-E4) | `scripts/realism.py` | Done |
 | Baselines and ablations (FR-E2, FR-E3) | `scripts/ablation.py` (configs `full`, `rules_only`, `model_only`, `no_risk`, `no_security`, `no_retries`; `JobState.ablate`), `--rescan-security` | Done (OpenRewrite not run), see below |
-| Gate study pack (FR-E7) | `scripts/gate_study.py prepare/status/report`, `codebridge/docs/gate_study.md` | Ready; review screen fixed on 28 Dec (see below); 0 of 10 study jobs reviewed so far |
+| Gate study pack (FR-E7) | `scripts/gate_study.py prepare/status/report`, `codebridge/docs/gate_study.md` | Done on 30 Dec: `study-01` to `study-10` reviewed at both gates and published (see below) |
 | Charts and CSVs (FR-E8), experiments tab (FR-U4) | `scripts/report_figures.py` → `workspace/results/report/`, Experiments tab in `app.py` | Done |
 
 **DayTrader 7** (github.com/samisalkosuo/sample.daytrader7, a fork of WASdev/sample.daytrader7, kept in
@@ -114,8 +114,42 @@ before, 1.57 GB with int8). Medium projects repeat about 10 of their 125 units, 
 about 8%, not enough for PR3. PR3 with the model (medium projects) and PR5 memory stay as limits; both
 would need a new runtime (ONNX Runtime) or a pre-quantised model file, which means a new download.
 
-**28 Dec: gate study, review screen fixed.** The study has no counted reviews yet: `study-01` to `study-10`
-all wait at gate 1. On 25 Dec six decisions were made, but in three new jobs started from study-09's project
+**30 Dec: last open requirements.** What was still open and could be done without a download:
+
+| Requirement | Result |
+| --- | --- |
+| FR-T5, static mutable state | Rule T26 (`transform/shared_state.py`): static collections of a bean move to an injected `<Class>State` component. Synchronized collections, not concurrent ones, because those reject null keys. `new XService()` still works for the characterization tests. Runs after the engine like T25; `transform_project(..., post_rules=False)` (was `bind_sql=False`) switches both off for the model's pairs. 5 held-out projects, rules only: 347/347 tests, 1,029/1,029 responses, 174/174 rules (`workspace/results-t26/` in the deploy worktree) |
+| FR-A11, symbol solver | Not needed. `scripts/callgraph_recall.py` takes javac's own call instructions as the reference: 1,290 of 1,290 calls between project methods found on DayTrader (recall 1.00, precision 0.37). Fixed on the way: calls in static blocks and field initializers, calls to inherited methods, nested classes with the same name in two files. DayTrader findings unchanged; `batch_eval.py` still 1.0 at every size and difficulty; with all analyses off the scores equal the M1 analyzer's |
+| FR-T2, reviewer comments | `pipeline/feedback.py`: a rejection is always answered at the next Gate 1. The study's two real questions ("Ddbutil risk is very high", "why legacyHelper have high risk now") now get the numbers behind the score |
+| PR5, model memory under 1 GB | Met with `model-int8.pt` (`training/compact_model.py`, once per trained model): peak 0.83 GB instead of 1.65 GB. 299 of 300 held-out units exact (32-bit: 300); test-418 loses a space (`StringDutyCeilingParam`), does not parse and falls back to the rules. Results: `workspace/eval/model-eval-int8` |
+| PR3, medium project with the model under 5 minutes | **Not met**: 359 s for seed 40 (medium, moderate) with 4 threads, on a laptop busy with OneDrive. One thread was about 20% faster on 5 units (3.2 against 4.1 s) and is now the default for the 8-bit model; repeated units are drafted once. Time seed 40 again on a quiet, plugged-in laptop |
+
+`pytest tests`: all 171 tests pass (run in parts). OneDrive syncs every file the pipeline writes under `workspace/` and used 3 to 4 cores for
+hours; pause it (or keep the project outside OneDrive) before timing anything.
+
+Left on purpose: OpenRewrite (FR-E2) and the SCARF applications (FR-E6), not downloaded by the owner's decision;
+the Qwen stretch model (FR-M4), optional, needs a download and another GPU training.
+
+**30 Dec: gate study finished (FR-E7).** `study-01` to `study-10` are reviewed at both gates and published.
+
+| Decisions by | Reviewers | Decisions | Approved first time | Gate 1 | Gate 2 | Minutes: mean / median / longest |
+| --- | --- | --- | --- | --- | --- | --- |
+| Independent reviewers | 8 | 13 | 80% | 3 of 5 | 5 of 5 | 0.74 / 0.41 / 1.85 |
+| Project team ("sam" is the owner) | 1 | 10 | 100% | 5 of 5 | 5 of 5 | 0.90 / 0.24 / 3.70 |
+| Everyone | 9 | 23 | 90% | 8 of 10 | 10 of 10 | 0.81 / 0.38 / 3.70 |
+
+Made with `gate_study.py report --team sam --same salonu=saloni` (one person typed two spellings), then
+`report_figures.py`. To say wherever these numbers are used:
+- 15 of 23 decisions took under 30 s and 8 have a comment: acceptance, not a careful check.
+- The 3 rejections (study-04 twice, study-09 once) did not change the plan: at that time the planner read only `keep <Class>` comments and said nothing about the others (changed the same day, see above; the study was not repeated).
+- 4 jobs were decided by the project team alone, 4 by independent reviewers alone, 2 by both.
+- study-08 was run again once from its saved gate 1 approval, after overlapping runs damaged its files (`run_job()` prevents that now).
+- `study-11` to `study-16` were added after the first results and have no reviews. Decisions in jobs outside the study are not counted.
+- study-10 showed 77/79 golden-master responses at gate 2: the busy laptop did not answer two requests to the legacy app within
+  30 s, and the time-outs were stored as its behaviour. A fresh recording gives 79/79. `record_legacy()` now refuses such a
+  recording. All ten projects together: 436/436 tests, 977/977 responses, 212/212 business rules.
+
+**28 Dec: gate study, review screen fixed.** At that time the study had no counted reviews. On 25 Dec six decisions were made, but in three new jobs started from study-09's project
 (a9cbb39f, 7091dd18, 456918cc), 4 to 20 s each and with Maven off. They cover one project outside the study,
 so they are not counted. The screen caused it: a project left in the picker replaced the opened job, and
 "Start migration job" was the most visible button. In `app.py`, study jobs now come first in the list, an
@@ -492,7 +526,11 @@ Demo script for the viva (about 5 minutes):
 | `codebridge/evaluation/pmd_baseline.py` | PMD (stock rules, `pmd_ruleset.xml`) + CPD smell baseline, FR-E2 |
 | `codebridge/security/scanners.py` | OSV-Scanner and Semgrep (`semgrep_rules.yml`) with the offline fallback, FR-S1/S2/S4 |
 | `codebridge/tools.py` | Finds PMD, OSV-Scanner and Semgrep (env var, PATH, `~/tools`) |
-| `codebridge/transform/rule_based.py` | Rules T1 to T13, legacy → Spring Boot (T12: DataSource into controllers that run JDBC; T13: interface-typed fields kept), and T25 (string-built SQL → PreparedStatement with bound parameters, run after the engine is chosen; `bind_sql=False` for the model's pairs) |
+| `codebridge/transform/rule_based.py` | Rules T1 to T13, legacy → Spring Boot (T12: DataSource into controllers that run JDBC; T13: interface-typed fields kept), and T25 (string-built SQL → PreparedStatement with bound parameters, run after the engine is chosen; `post_rules=False` for the model's pairs) |
+| `codebridge/transform/shared_state.py` | Rule T26: static collections of a bean → injected `<Class>State` component (FR-T5) |
+| `codebridge/transform/compact_model.py` | The model as 8-bit integers on disk (`model-int8.pt`, made by `training/compact_model.py`) |
+| `codebridge/pipeline/feedback.py` | Reviewer comments: `keep ...`, risk explained, or "not understood" |
+| `codebridge/evaluation/callgraph.py`, `scripts/callgraph_recall.py` | Call-graph recall against javap (FR-A11) |
 | `codebridge/transform/members.py` | Class → header + methods (the model's units), `assemble()`, `canonical()` |
 | `codebridge/transform/model_transformer.py` | Fine-tuned CodeT5+ from `models/` if present: unit drafts, copy look-ahead decoding, parse check, `compile_check()` |
 | `codebridge/transform/real_code.py` | Real Java EE projects (FR-T8): `classify()`, rules T14-T24 (EJB, CDI, MDB, JNDI, timers, resources → Spring), support classes, `manual/`, `compile_quarantine()` |
@@ -541,7 +579,7 @@ Demo script for the viva (about 5 minutes):
 | M3 | 10–23 Jan (built 11 Dec) | Sandbox | Dockerfiles for legacy (JDK 8 + Jetty) and modern (JDK 17); golden-master record and replay; behaviour-preservation rate; SQLite checkpointer |
 | M4 | 24 Jan–6 Feb (done 21 Dec) | Own model | Export 13k to 22k verified pairs; train CodeT5+ 220M on Kaggle; held-out-domain results; model wired in with parse + compile check; fallback rate reported |
 | M5 | 7–20 Feb (done 21 Dec) | Full pipeline on real code | DayTrader 7 through the pipeline (SCARF apps not downloaded, owner's decision); rules T14-T24; gate timing; job list in UI |
-| M6 | 21–27 Feb (built 21 Dec) | Experiments | Baselines (rules only, model only; OpenRewrite not downloaded), ablations, realism (KS), diversity (Jaccard), gate study with 10+ reviewed migrations (pack ready, reviews pending) |
+| M6 | 21–27 Feb (built 21 Dec) | Experiments | Baselines (rules only, model only; OpenRewrite not downloaded), ablations, realism (KS), diversity (Jaccard), gate study with 10 reviewed migrations (30 Dec) |
 | M7 | 28 Feb–10 Mar (drafted 21 Dec; owner's target 30 Dec) | Report and viva | Report chapters, charts from CSVs, slides, rehearsed demo |
 
 Buffer: if M4 slips, skip the Qwen stretch model. If M5 slips, use one real app instead of three.
@@ -602,5 +640,5 @@ Buffer: if M4 slips, skip the Qwen stretch model. If M5 slips, use one real app 
 - [x] M4: pairs exported, model trained on Kaggle (`training/kaggle_run.py all`), held-out results with `training/evaluate_model.py`, full pipeline run with the model.
 - [x] M5: DayTrader 7 through the pipeline (rules T14-T24, Docker tests on JDK 17), Java EE entry points, hand labels, gate timing, job list.
 - [x] M6: realism, diversity, rules-only/model-only baselines and ablations, charts and CSVs, Experiments tab, gate-study pack.
-- [ ] Gate study: classmates or the guide decide both gates of `study-01` to `study-10` (`codebridge/docs/gate_study.md`), then `scripts/gate_study.py report`.
+- [x] Gate study: both gates of `study-01` to `study-10` decided by 9 reviewers, results in `workspace/results/gate_study.json` and the report, section 7.8.
 - [ ] Report and slides: fill in names and roll numbers, accept or reject the reference suggestions, edit and submit.

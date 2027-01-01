@@ -34,6 +34,7 @@ from pathlib import Path
 
 from ..analysis.javaparse import _PARSER
 from ..sandbox.runner import maven
+from .compact_model import load_compact
 from .members import assemble, class_name, units
 
 DEFAULT_DIR = Path(__file__).resolve().parents[2] / "models" / "codebridge-codet5p-220m"
@@ -152,14 +153,20 @@ class CodeT5Transformer(UnitModel):
     def __init__(self, model_dir: Path, threads: int | None = None, max_new: int = MAX_NEW):
         import torch  # heavy imports, only when a model is installed
         from transformers import AutoModelForSeq2SeqLM, AutoTokenizer
-        torch.set_num_threads(threads or int(os.environ.get("CODEBRIDGE_MODEL_THREADS", "4")))
         self.torch = torch
         self.tok = AutoTokenizer.from_pretrained(model_dir)
-        self.model = AutoModelForSeq2SeqLM.from_pretrained(model_dir, dtype=torch.float32).eval()
+        self.model = load_compact(model_dir, torch)
+        self.compact = self.model is not None
+        # each decoding step is small: 8-bit layers are fastest on one core, 32-bit layers on four (measured
+        # on the reference laptop, i5-1235U; more threads wait for each other on its slower cores)
+        torch.set_num_threads(threads or int(os.environ.get("CODEBRIDGE_MODEL_THREADS", "1" if self.compact else "4")))
+        if self.model is None:
+            self.model = AutoModelForSeq2SeqLM.from_pretrained(model_dir, dtype=torch.float32).eval()
         self.start = self.model.config.decoder_start_token_id
         self.eos = self.model.config.eos_token_id
         self.max_new = max_new
         self.repairs = {"placeholder runs closed": 0, "placeholder counts filled": 0}
+        self.done: dict[str, str | Rejected] = {}      # decoding is deterministic: a repeated unit is drafted once
 
     def _text(self, tokens: list[int]) -> str:
         return self.tok.decode(tokens, skip_special_tokens=True)
@@ -168,31 +175,32 @@ class CodeT5Transformer(UnitModel):
         return "?" in self._text(new) and placeholder_overrun(self._text(tokens))
 
     def translate(self, prompts: list[str]) -> list[str | Rejected]:
-        out = []
         for p in prompts:
-            ids = self.tok(p).input_ids
-            if len(ids) > MAX_SOURCE:
-                out.append(Rejected("unit too long"))
-                continue
-            prefix: list[int] = []
-            for _ in range(4):          # a unit has at most a few INSERTs
-                gen, status = decode(self.model, ids, self.start, self.eos, self.max_new, self.torch,
-                                     prefix=prefix, stop=self._overrun)
-                if status != "stopped":
-                    break
-                fixed = close_placeholders(self._text(gen), p)
-                if fixed is None:
-                    status = "limit"
-                    break
-                self.repairs["placeholder runs closed"] += 1
-                prefix = self.tok(fixed, add_special_tokens=False).input_ids
-            if status != "eos":
-                out.append(Rejected("draft truncated"))
-                continue
-            text, filled = fill_placeholders(self._text(gen))
-            self.repairs["placeholder counts filled"] += filled
-            out.append(text)
-        return out
+            if p not in self.done:
+                self.done[p] = self._draft(p)
+        return [self.done[p] for p in prompts]
+
+    def _draft(self, p: str) -> str | Rejected:
+        ids = self.tok(p).input_ids
+        if len(ids) > MAX_SOURCE:
+            return Rejected("unit too long")
+        prefix: list[int] = []
+        for _ in range(4):          # a unit has at most a few INSERTs
+            gen, status = decode(self.model, ids, self.start, self.eos, self.max_new, self.torch,
+                                 prefix=prefix, stop=self._overrun)
+            if status != "stopped":
+                break
+            fixed = close_placeholders(self._text(gen), p)
+            if fixed is None:
+                status = "limit"
+                break
+            self.repairs["placeholder runs closed"] += 1
+            prefix = self.tok(fixed, add_special_tokens=False).input_ids
+        if status != "eos":
+            return Rejected("draft truncated")
+        text, filled = fill_placeholders(self._text(gen))
+        self.repairs["placeholder counts filled"] += filled
+        return text
 
 
 def _propose(src: list[int], dec: list[int], k: int, n: int, at: int = 0) -> tuple[list[int], int, bool]:
@@ -230,7 +238,7 @@ def decode(model, src: list[int], start: int, eos: int, max_new: int, torch, k: 
     Returns (tokens without start or EOS, "eos" | "stopped" | "limit")."""
     lo = min(LOOKAHEAD_MIN, k)
     width = min(LOOKAHEAD_START, k)
-    with torch.no_grad():
+    with torch.inference_mode():
         enc = model.get_encoder()(input_ids=torch.tensor([src]))
         dec, past, at = [start, *prefix], None, 0
         while len(dec) <= max_new:

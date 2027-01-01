@@ -196,7 +196,7 @@ def main():
         meta = gt["meta"]
         mod = work / "modern" / proj.name.replace("legacy", "modern")
         an = analyze(proj, with_baselines=False)
-        res = transform_project(proj, mod, an, meta, bind_sql=False)   # the units' targets (T25 runs after them)
+        res = transform_project(proj, mod, an, meta, post_rules=False)   # the units' targets (T25 and T26 run after them)
         info = {"seed": seed, "project": proj.name, "domain": meta["domain"], "difficulty": diff, "size": size}
         if a.verify:
             p = subprocess.run([mvn, "-q", "-B", "test"], cwd=mod, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=900)

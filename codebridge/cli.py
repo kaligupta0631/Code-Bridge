@@ -55,6 +55,10 @@ def ask(payload, auto):
     print("\n" + "=" * 70 + f"\nHUMAN GATE {payload['gate']}: {payload['title']}\n" + "=" * 70)
     if payload["gate"] == 1:
         p = payload["plan"]
+        for f in p.get("feedback", []):
+            print(f"  Your comment at gate {f['gate']}: {f['comment']}")
+            for a in f["answers"]:
+                print(f"    -> {a}")
         for st in p["steps"]:
             print(f"  [{st['risk']:6s}] {st['layer']:8s} {st['class']:28s} -> {st['target']}")
         print(f"  remove {len(p['remove_dead_classes'])} dead classes, {len(p['remove_dead_methods'])} dead methods, "

@@ -177,7 +177,7 @@ Status: **Done** = in the 10 Dec demo, **Partial**, **Todo**.
 | FR-A8 | Recover business rules from guarded branches (comparisons with literals, constants or getters; outcome is a returned string, a throw, or a numeric assignment). Resolve named constants to values. Nested ifs without else form one rule; a condition held in a same-class boolean predicate method is inlined. | M | Done |
 | FR-A9 | Produce a plain-English summary of each class's role. | S | Done |
 | FR-A10 | Rank classes by a risk score from CC, fan-in, fan-out and smell count, with LOW, MEDIUM and HIGH bands. | M | Done |
-| FR-A11 | Optional symbol resolution with JavaParser SymbolSolver for real repositories, if call-graph recall on real code is below 0.8. | C | Todo |
+| FR-A11 | Optional symbol resolution with JavaParser SymbolSolver for real repositories, if call-graph recall on real code is below 0.8. | C | Done, solver not needed (30 Dec: `scripts/callgraph_recall.py` compares the call graph with the calls javac wrote into the class files. On DayTrader 7 it has all 1,290 calls between project methods that both versions contain, recall 1.00; precision is 0.37, because an unresolved receiver is linked to every method of that name on purpose. The measurement led to two fixes: calls in static blocks and field initializers, and calls to inherited methods, are now followed) |
 
 #### 3.1.3 Orchestrator and gates (FR-O)
 
@@ -197,10 +197,10 @@ Status: **Done** = in the 10 Dec demo, **Partial**, **Todo**.
 | ID | Requirement | Priority | Status |
 | --- | --- | --- | --- |
 | FR-T1 | The Planner orders classes leaves first (model, util, dao, service, web), lowest risk first within a layer, and lists dead code to remove. | M | Done |
-| FR-T2 | The Planner honours reviewer comments of the form `keep <Class>` or `keep <Class.method>`. | M | Done |
+| FR-T2 | The Planner honours reviewer comments of the form `keep <Class>` or `keep <Class.method>`. | M | Done (extended 30 Dec after the gate study: `pipeline/feedback.py` also accepts a method name alone and small typos, keeps earlier `keep` comments in force, explains the risk of a class the reviewer names, and answers every rejection at the next Gate 1) |
 | FR-T3 | Rule-based transformer rules T1 to T13 (see README and `rule_based.py`): dead-code removal, servlet/Struts/JAX-RS to `@RestController`, request parameters to `@RequestParam`, PrintWriter to return value, constructor injection, DataSource injection, `@Service`/`@Repository`, Spring Boot 3 pom, JUnit 5, DataSource injection into controllers that run JDBC themselves (T12), interface-typed fields holding a non-bean implementation kept as plain fields (T13). | M | Done |
 | FR-T4 | Rewrite string-built SQL into PreparedStatement or JdbcTemplate with bound parameters. | S | Done (25 Dec: rule T25 in `rule_based.py`, on the rules' classes and the model's drafts alike. On the 5 held-out ablation projects the 35 CWE-89 findings in the migrated code went to 0, with all 347 tests and 1,029 golden-master cases still passing. Values concatenated without quotes are left alone and still reported) |
-| FR-T5 | Replace static mutable state with an injected, thread-safe bean. | C | Todo |
+| FR-T5 | Replace static mutable state with an injected, thread-safe bean. | C | Done (30 Dec: rule T26 in `shared_state.py` moves static collections of a Spring bean into an injected `<Class>State` component with synchronized collections. On the 5 held-out ablation projects all 347 tests, 1,029 golden-master responses and 174 business rules still pass. Static fields other classes use, or that are not collections, are left and named in the log; real projects (rules T14 to T24) are not changed) |
 | FR-T6 | Try the fine-tuned model first for each class. Accept the draft only if it parses with no syntax errors and compiles; otherwise use the rules. Log the fallback. | M | Done (M4: web, service and DAO classes, migrated unit by unit (FR-M1); parse check per class, then `mvn compile` puts the rules back for drafts that do not compile; a retry after failed tests uses the rules only) |
 | FR-T7 | Produce a unified diff for every changed file. | M | Done |
 | FR-T8 | Handle real projects whose layout is not generated (no ground truth, unknown packages), at least for servlets, JDBC DAOs and services. | S | Done (M5: multi-module Java EE 7 projects; rules T14-T24 for servlets, EJBs, CDI, MDBs, JNDI, timers, WebSocket, JAX-RS; JSF and interceptors to `manual/`; classes that do not compile are moved to `manual/`. DayTrader 7: 93 of 108 classes compile) |
@@ -241,7 +241,7 @@ Status: **Done** = in the 10 Dec demo, **Partial**, **Todo**.
 | FR-E4 | Realism: Kolmogorov-Smirnov distance between generated and real projects on LOC per class, methods per class, CC per method, fan-out. | M | Done (M6: `scripts/realism.py`, 60 generated projects vs DayTrader 7: KS D 0.195 LOC/class, 0.268 methods/class, 0.066 CC/method, 0.165 fan-out) |
 | FR-E5 | Diversity: mean and max pairwise 5-gram Jaccard over the dataset. | M | Done (manifest.json; table and histogram from `scripts/report_figures.py`) |
 | FR-E6 | Real code: run the pipeline on DayTrader 7 and at least 2 SCARF whole applications. Report compile rate, test pass rate, CVE change, and hand-labelled precision of 30 dead-code findings. | M | Partial (M5: DayTrader 7 done, `scripts/real_eval.py`; the SCARF applications were not downloaded (owner's decision), and DayTrader has only 28 findings to label, all labelled) |
-| FR-E7 | Gate study: at least 10 migrations reviewed by real reviewers. Report first-time approval rate and minutes per review. | M | Partial (M6: study pack ready: `scripts/gate_study.py`, `codebridge/docs/gate_study.md`; reviews pending) |
+| FR-E7 | Gate study: at least 10 migrations reviewed by real reviewers. Report first-time approval rate and minutes per review. | M | Done (30 Dec 2026: 10 migrations, 9 reviewers, 23 decisions; 90% approved first time, 80% by the 8 independent reviewers; mean 0.81, median 0.38 minutes per review. Limits: 4 jobs decided by the project team alone, most reviews under 30 seconds) |
 | FR-E8 | Export all results as CSV and charts for the report. | S | Done (M6: `scripts/report_figures.py` -> `workspace/results/report`) |
 
 #### 3.1.9 Model (FR-M)
@@ -251,7 +251,7 @@ Status: **Done** = in the 10 Dec demo, **Partial**, **Todo**.
 | FR-M1 | Export member-level legacy → Spring pairs (the class header, and each method that uses a legacy API) from verified migrations, with behaviour-preserving noise. Split by domain (train: banking, insurance, telecom; validation: healthcare; test: logistics); all three difficulty levels mixed. | M | Done (M4: `training/export_pairs.py`; class-level pairs did not fit: every DAO class and most web classes are over CodeT5+'s 1,024 tokens) |
 | FR-M2 | Fine-tune CodeT5+ 220M on Kaggle. Save the checkpoint and training log. | M | Done (M4: 11,433 training pairs, 3 epochs on one T4 in 78 minutes; best checkpoint by healthcare eval loss saved with `train_log.json` and `run.json` in `models/codebridge-codet5p-220m`) |
 | FR-M3 | Evaluate on the held-out domain: parse rate, compile rate, exact match, CodeBLEU, CPU seconds per class. | M | Done (M4, logistics: 300 units 100% exact and parsing, CodeBLEU 1.0 (plain greedy 93.7%; the decoder enforces one `?` per INSERT column); 3 projects: 63 of 66 classes drafted, all compile, `mvn test` passes, 13.2 s per class; see handoff section 0) |
-| FR-M4 | Stretch: LoRA on Qwen2.5-Coder-0.5B, quantised to 4-bit GGUF, run with llama.cpp; compare with CodeT5+. | C | Todo |
+| FR-M4 | Stretch: LoRA on Qwen2.5-Coder-0.5B, quantised to 4-bit GGUF, run with llama.cpp; compare with CodeT5+. | C | Not done (optional; needs a new model and tool download and another GPU training) |
 
 #### 3.1.10 User interfaces (FR-U)
 
@@ -279,13 +279,18 @@ Status: **Done** = in the 10 Dec demo, **Partial**, **Todo**.
 | PR4 | Peak memory under 4 GB for the whole pipeline excluding Docker; each Docker container capped at 2 GB. |
 | PR5 | Model inference under 1 GB RAM and under 20 seconds per class on 4 CPU cores. |
 
+Measured on the reference laptop (i5-1235U, 8 GB): PR1 met (0.24 s for 6,167 lines). PR2 met (4.2 s for DayTrader, 15,374
+lines). PR3 met for the rules (0.45 s) and for small projects with the model (2 to 3 minutes), not for medium ones (5.5 to 6
+minutes). PR4 met on a medium project with the model (Python and Java together peaked at 0.7 GB of resident memory). PR5 met
+with the 8-bit model (peak 0.83 GB, 13 s per class).
+
 ### 3.4 Software quality attributes
 
 - **Reproducibility:** every experiment records seed, generator version, git commit and tool versions.
 - **Correctness:** every released project passes FR-G14. Unit tests cover every analyser.
 - **Maintainability:** new domains are data-only (`domains.py`). New transformation rules are separate functions with their own tests.
 - **Portability:** pure Python plus optional Java tooling; runs on Windows, macOS and Linux.
-- **Transparency:** every changed line can be traced to a rule id (T1 to T24) or a model draft in the transformation log.
+- **Transparency:** every changed line can be traced to a rule id (T1 to T26) or a model draft in the transformation log.
 - **Safety:** no generated code is written to the output until Gate 2 approves.
 
 ### 3.5 Design constraints
@@ -363,8 +368,8 @@ Acceptance: all M requirements are Done, and the final report contains the resul
 | comprehension | Comprehension | Business rules, class summaries |
 | graph | Dependency Graph | Edges, entry points |
 | risk | Risk & Dead-Code | Dead code, smells, ranking, CC |
-| plan | Planner | Ordered steps, removals, kept items, revision |
-| gate1 / gate2 | Gates | approved, reviewer, comment (to add: seconds spent) |
+| plan | Planner | Ordered steps, removals, kept items, revision, answers to the reviewers' comments |
+| gate1 / gate2 | Gates | approved, reviewer, comment, seconds spent (every decision is also kept in `reviews`) |
 | transform | Transformation | Log, diffs, file map, engine, model stats (classes drafted, fallbacks by reason, units, seconds, compile check) |
 | security | Security Scan | CVEs and findings before and after |
 | tests | Test Gen + Sandbox | Rule preservation, test counts, Maven result, golden master (rate, mismatches, URL map) |

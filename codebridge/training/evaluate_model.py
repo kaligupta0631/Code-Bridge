@@ -8,7 +8,7 @@ and DAO class goes through the pipeline's model path, then the project is compil
 do not compile go back to the rules) and tested. Reported: parse rate, compile rate, exact match
 with the rules' class, fallback rate, CPU seconds per class, and whether `mvn test` passes.
 
-Times are wall-clock seconds on the laptop's CPU (CODEBRIDGE_MODEL_THREADS, default 4 threads), the
+Times are wall-clock seconds on the laptop's CPU (CODEBRIDGE_MODEL_THREADS, default 1 thread with model-int8.pt, else 4), the
 measure the SRS budget uses (PR5: under 20 s per class on 4 cores).
 
   python training/evaluate_model.py --units 300 --projects 3 [--resume]

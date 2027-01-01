@@ -93,10 +93,11 @@ class ClassInfo:
     field_mods: dict        # name -> modifiers text
     field_values: dict      # name -> initializer text
     field_nodes: dict
-    init_calls: list
+    init_calls: list        # calls in field initializers
     init_news: list
     methods: list
     node: object = None
+    init_blocks: list = field(default_factory=list)   # (static?, locals, calls, news) of field initializers and { } blocks
 
     @property
     def is_bean(self) -> bool:
@@ -147,6 +148,20 @@ def _collect_calls(node, mi_calls, mi_news):
             mi_news.append(base_type(txt(n.child_by_field_name("type"))))
 
 
+def _locals(body) -> dict:
+    """Local variable -> type, loop variables included."""
+    locs = {}
+    for n in walk(body):
+        if n.type == "local_variable_declaration":
+            t = base_type(txt(n.child_by_field_name("type")))
+            for d in n.children:
+                if d.type == "variable_declarator":
+                    locs[txt(d.child_by_field_name("name"))] = t
+        elif n.type == "enhanced_for_statement":
+            locs[txt(n.child_by_field_name("name"))] = base_type(txt(n.child_by_field_name("type")))
+    return locs
+
+
 def parse_file(path: Path, rel: str) -> list[ClassInfo]:
     src = path.read_bytes()
     tree = _PARSER.parse(src)
@@ -182,6 +197,13 @@ def parse_file(path: Path, rel: str) -> list[ClassInfo]:
                         ci.field_values[fname] = txt(val)
                         if val is not None:
                             _collect_calls(val, ci.init_calls, ci.init_news)
+                            calls, news = [], []
+                            _collect_calls(val, calls, news)
+                            ci.init_blocks.append(("static" in mods.split(), {}, calls, news))
+            elif mem.type in ("static_initializer", "block"):
+                calls, news = [], []
+                _collect_calls(mem, calls, news)
+                ci.init_blocks.append((mem.type == "static_initializer", _locals(mem), calls, news))
             elif mem.type in ("method_declaration", "constructor_declaration"):
                 is_ctor = mem.type == "constructor_declaration"
                 mname = txt(mem.child_by_field_name("name"))
@@ -190,16 +212,7 @@ def parse_file(path: Path, rel: str) -> list[ClassInfo]:
                     if p.type == "formal_parameter":
                         params[txt(p.child_by_field_name("name"))] = base_type(txt(p.child_by_field_name("type")))
                 mbody = mem.child_by_field_name("body")
-                locs = {}
-                if mbody is not None:
-                    for n in walk(mbody):
-                        if n.type == "local_variable_declaration":
-                            t = base_type(txt(n.child_by_field_name("type")))
-                            for d in n.children:
-                                if d.type == "variable_declarator":
-                                    locs[txt(d.child_by_field_name("name"))] = t
-                        elif n.type == "enhanced_for_statement":
-                            locs[txt(n.child_by_field_name("name"))] = base_type(txt(n.child_by_field_name("type")))
+                locs = _locals(mbody) if mbody is not None else {}
                 mods = _modifiers(mem)
                 mi = MethodInfo(cls=name, name=mname, file=rel, start=mem.start_point[0] + 1,
                                 end=mem.end_point[0] + 1, params=params, locals=locs,

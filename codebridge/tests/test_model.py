@@ -34,7 +34,10 @@ def project(tmp_path_factory):
     proj, gt = generate(2, tmp / "legacy", size="small", difficulty="hard")
     an = analyze(proj, with_baselines=False)
     rules = transform_project(proj, tmp / "rules", an, gt["meta"])
-    return {"proj": proj, "meta": gt["meta"], "an": an, "rules": rules, "rules_dir": tmp / "rules", "tmp": tmp}
+    # what the model is trained on: the rules without T25 and T26, which run on its drafts afterwards
+    transform_project(proj, tmp / "targets", an, gt["meta"], post_rules=False)
+    return {"proj": proj, "meta": gt["meta"], "an": an, "rules": rules, "rules_dir": tmp / "rules",
+            "targets_dir": tmp / "targets", "tmp": tmp}
 
 
 def _layer(rel, meta):
@@ -54,7 +57,7 @@ class Oracle(mt.UnitModel):
             e = styles.get(Path(rel).stem.replace("Servlet", "").replace("Action", "").replace("Resource", ""), {})
             path = e.get("path") if layer == "web" and e.get("web_style") != "jaxrs" else None
             sp, us = units(layer, text, path)
-            target = split_class((project["rules_dir"] / project["rules"]["file_map"][rel]).read_text())
+            target = split_class((project["targets_dir"] / project["rules"]["file_map"][rel]).read_text())
             self.answers[us[0].prompt] = target.header
             for u in us[1:]:
                 self.answers[u.prompt] = target.methods[u.index]
@@ -263,3 +266,43 @@ def test_exported_pairs_are_aligned_and_noise_keeps_behaviour(project):
         noisy = ex.reformat(text, rng)
         assert noisy.replace("/* legacy */", "").split() == text.split()
     assert n > 0
+
+
+def test_compact_model_file_gives_the_quantized_model_back(tmp_path, monkeypatch):
+    """PR3/PR5: model-int8.pt is read without the 32-bit weights, and only for the checkpoint it was made from."""
+    torch = pytest.importorskip("torch")
+    transformers = pytest.importorskip("transformers")
+    from codebridge.transform.compact_model import COMPACT_FILE, load_compact, quantize, save_compact
+    monkeypatch.delenv("CODEBRIDGE_MODEL_COMPACT", raising=False)
+    torch.manual_seed(2)
+    cfg = transformers.T5Config(vocab_size=50, d_model=32, d_ff=64, d_kv=8, num_layers=2, num_heads=2,
+                                decoder_start_token_id=0, pad_token_id=0, eos_token_id=1)
+    model = transformers.T5ForConditionalGeneration(cfg).eval()
+    model.save_pretrained(tmp_path)
+    assert load_compact(tmp_path, torch) is None                    # not made yet
+    save_compact(tmp_path, torch)
+    small = load_compact(tmp_path, torch)
+    src, dec = torch.tensor([[5, 9, 7, 30, 1]]), torch.tensor([[0, 12, 4]])
+    with torch.no_grad():
+        want = quantize(model, torch)(input_ids=src, decoder_input_ids=dec).logits
+        assert torch.equal(small(input_ids=src, decoder_input_ids=dec).logits, want)
+    assert (tmp_path / COMPACT_FILE).stat().st_size < (tmp_path / "model.safetensors").stat().st_size
+    monkeypatch.setenv("CODEBRIDGE_MODEL_COMPACT", "0")
+    assert load_compact(tmp_path, torch) is None
+    monkeypatch.delenv("CODEBRIDGE_MODEL_COMPACT")
+    torch.manual_seed(3)
+    transformers.T5ForConditionalGeneration(cfg).save_pretrained(tmp_path)      # trained again
+    assert load_compact(tmp_path, torch) is None
+
+
+def test_a_repeated_unit_is_drafted_once():
+    class Counting(mt.CodeT5Transformer):
+        def __init__(self):
+            self.done, self.calls = {}, []
+
+        def _draft(self, p):
+            self.calls.append(p)
+            return p.upper()
+
+    m = Counting()
+    assert m.translate(["a", "b", "a"]) == ["A", "B", "A"] and m.translate(["b"]) == ["B"] and m.calls == ["a", "b"]

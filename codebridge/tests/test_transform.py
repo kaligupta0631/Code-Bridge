@@ -163,9 +163,85 @@ def test_t25_on_a_generated_project_and_off_for_the_model_pairs(tmp_path):
     concat = re.compile(r"execute\w*\(\"[^\"]*'\" \+")
     legacy = sum(len(concat.findall(f.read_text())) for f in proj.rglob("*.java"))
     on = transform_project(proj, tmp_path / "on", an, gt["meta"])
-    off = transform_project(proj, tmp_path / "off", an, gt["meta"], bind_sql=False)
+    off = transform_project(proj, tmp_path / "off", an, gt["meta"], post_rules=False)
     assert legacy > 0
     assert sum(len(concat.findall(f.read_text())) for f in (tmp_path / "on").rglob("*.java")) == 0
     assert sum(len(concat.findall(f.read_text())) for f in (tmp_path / "off").rglob("*.java")) == legacy
     assert sum(int(re.search(r"T25 (\d+)", l)[1]) for l in on["log"] if "T25" in l) == legacy
     assert not any("T25" in l for l in off["log"])
+
+
+SERVICE_WITH_STATE = """package com.acme.service;
+
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import org.springframework.stereotype.Service;
+
+@Service
+public class ItemService {
+
+    private static final int LIMIT = 3;
+    public static Map CACHE = new HashMap();
+    static List<String> LAST_IDS = new ArrayList<String>();
+    private static int calls = 0;
+
+    public String use(String id) {
+        calls++;
+        CACHE.put(id, null);
+        ItemService.LAST_IDS.add(id);
+        return "CACHE" + other.CACHE + CACHE.size();
+    }
+}
+"""
+
+
+def test_t26_moves_static_collections_to_an_injected_bean():
+    from codebridge.transform.shared_state import inject_shared_state
+    log = []
+    out, state = inject_shared_state(SERVICE_WITH_STATE, "ItemService", log)
+    assert "static Map" not in out and "static List" not in out and "private static int calls = 0;" in out
+    assert "sharedState.cache().put(id, null);" in out and "sharedState.lastIds().add(id);" in out
+    assert 'return "CACHE" + other.CACHE + sharedState.cache().size();' in out     # text and other classes: untouched
+    assert "public ItemService() {\n        this(new ItemServiceState());" in out  # tests call new ItemService()
+    assert "@Autowired\n    public ItemService(ItemServiceState sharedState) {" in out
+    assert "import java.util" not in out
+    assert "private final Map<Object, Object> cache = Collections.synchronizedMap(new HashMap<>());" in state
+    assert "private final List<String> lastIds = Collections.synchronizedList(new ArrayList<>());" in state
+    assert "@Component\npublic class ItemServiceState {" in state
+    assert log == ["ItemService: static field calls left for the reviewer (not a plain collection)",
+                   "ItemService: T26 static CACHE, LAST_IDS -> injected thread-safe ItemServiceState"]
+    assert inject_shared_state(out, "ItemService", []) == (out, None)
+
+
+def test_t26_leaves_what_it_cannot_move_safely():
+    from codebridge.transform.shared_state import inject_shared_state
+    log = []
+    out, state = inject_shared_state(SERVICE_WITH_STATE, "ItemService", log, lambda cls, field: field == "CACHE")
+    assert "public static Map CACHE = new HashMap();" in out and "sharedState.lastIds()" in out
+    assert "ItemService: static field CACHE left for the reviewer (other classes use it)" in log
+    built = SERVICE_WITH_STATE.replace("    public String use", "    public ItemService(int x) {\n    }\n\n    public String use")
+    assert inject_shared_state(built, "ItemService", []) == (built, None)
+    shadowed = SERVICE_WITH_STATE.replace("use(String id)", "use(String id, Map CACHE, List LAST_IDS)")
+    assert inject_shared_state(shadowed, "ItemService", []) == (shadowed, None)
+    helper = SERVICE_WITH_STATE.replace("@Service\n", "")
+    assert inject_shared_state(helper, "ItemService", []) == (helper, None)       # not a Spring bean
+
+
+def test_t26_on_a_generated_project_and_off_for_the_model_pairs(tmp_path):
+    from codebridge.analysis.run import analyze
+    from codebridge.generator.generate import generate
+    from codebridge.transform.rule_based import transform_project
+    proj, gt = generate(41, tmp_path / "legacy", "logistics", "small", "hard")
+    an = analyze(proj, with_baselines=False)
+    assert any(s["type"] == "static_mutable" for s in an["smells"])
+    on = transform_project(proj, tmp_path / "on", an, gt["meta"])
+    off = transform_project(proj, tmp_path / "off", an, gt["meta"], post_rules=False)
+    moved = [l.split(":")[0] for l in on["log"] if "T26" in l]
+    assert len(moved) == 1 and not any("T26" in l for l in off["log"])
+    state = f"{moved[0]}State.java"
+    assert [d["modern"].endswith(state) for d in on["diffs"]].count(True) == 1
+    assert [f.name for f in (tmp_path / "on").rglob("*State.java")] == [state]
+    assert not list((tmp_path / "off").rglob("*State.java"))
+    assert not [s for s in analyze(tmp_path / "on", with_baselines=False)["smells"] if s["type"] == "static_mutable"]

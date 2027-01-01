@@ -171,6 +171,38 @@ def test_golden_check_records_replays_and_caches(project, migrated, monkeypatch,
     assert res2["legacy_cached"] and started == ["legacy", "modern", "modern"]
 
 
+def test_a_timeout_is_not_recorded_as_the_old_behaviour(project, migrated, monkeypatch, tmp_path):
+    """study-10: two requests timed out on a busy laptop, and the stored recording then failed a correct migration."""
+    p, _ = project
+    cases = rp.load_cases(p)["cases"]
+    t, started, busy = translator(route_map(p, migrated)), [], [True]
+
+    @contextmanager
+    def fake_running_app(kind, proj, gm_dir, mode, log=print):
+        started.append(kind)
+        with fake_app(cases, t if kind == "modern" else (lambda x: x)) as app:
+            yield app
+
+    def replay(url, cs, translate=lambda x: x):
+        got = [c["expected"] for c in cs]
+        return [{"status": 0, "body": "<no response: timed out>"}, *got[1:]] if busy[0] and started[-1] == "legacy" else got
+
+    monkeypatch.setattr(check, "pick_mode", lambda mode: "local")
+    monkeypatch.setattr(check, "running_app", fake_running_app)
+    monkeypatch.setattr(check.rp, "replay", replay)
+    res = check.golden_check(p, migrated, "local", log=lambda m: None, cache_dir=tmp_path)
+    assert res["rate"] == 1.0 and res["reference"].startswith("generator prediction") and "1 of" in res["legacy_error"]
+    assert not list(tmp_path.rglob("*.json"))                                        # recorded again next time
+    busy[0] = False
+    assert check.golden_check(p, migrated, "local", log=lambda m: None, cache_dir=tmp_path)["reference"] == "legacy recording"
+    stored = next(tmp_path.rglob("*.json"))
+    old = json.loads(stored.read_text())
+    old["responses"][0] = {"status": 0, "body": "<no response: timed out>"}          # stored before this was fixed
+    stored.write_text(json.dumps(old))
+    res = check.golden_check(p, migrated, "local", log=lambda m: None, cache_dir=tmp_path)
+    assert not res["legacy_cached"] and res["rate"] == 1.0
+
+
 def test_golden_check_skips_cleanly(project, migrated, monkeypatch, tmp_path):
     assert check.golden_check(migrated, migrated, "auto")["status"].startswith("skipped: no golden-master")
     monkeypatch.setattr(check, "pick_mode", lambda mode: None)

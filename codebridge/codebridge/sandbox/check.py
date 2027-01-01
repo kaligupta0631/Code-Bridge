@@ -31,20 +31,28 @@ def project_hash(project: str | Path) -> str:
     return h.hexdigest()
 
 
+def unanswered(responses: list[dict]) -> int:
+    """Requests that got no response at all (status 0), such as time-outs on a busy computer."""
+    return sum(r["status"] == 0 for r in responses)
+
+
 def record_legacy(legacy: str | Path, cases: list[dict], mode: str, log=print, cache_dir: Path | None = None) -> dict:
-    """Responses of the legacy app to every case: {mode, responses, seconds, cached}."""
+    """Responses of the legacy app to every case: {mode, responses, seconds, cached}. A request without an answer says
+    nothing about the app's behaviour, so an incomplete recording is refused and never cached."""
     cache_dir = Path(cache_dir or CACHE_DIR)
     key = f"{Path(legacy).name}-{mode}-v{IMAGE_VERSION}-{project_hash(legacy)[:16]}"
     cached = cache_dir / "recordings" / f"{key}.json"
     if cached.exists():
         rec = json.loads(cached.read_text())
-        if len(rec.get("responses", [])) == len(cases):
+        if len(rec.get("responses", [])) == len(cases) and not unanswered(rec["responses"]):
             log("legacy recording taken from the cache")
             return {**rec, "cached": True}
     t0 = time.time()
     with running_app("legacy", legacy, Path(legacy) / "golden_master", mode, log) as app:
         responses = rp.replay(app.base_url, cases)
         tail = app.log()
+    if n := unanswered(responses):
+        raise SandboxError(f"the legacy app did not answer {n} of {len(cases)} requests in time", tail)
     rec = {"mode": mode, "responses": responses, "seconds": round(time.time() - t0, 1), "log_tail": tail[-3000:]}
     cached.parent.mkdir(parents=True, exist_ok=True)
     cached.write_text(json.dumps(rec))

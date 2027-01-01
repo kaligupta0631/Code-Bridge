@@ -414,6 +414,9 @@ with tab["Migration pipeline"]:
             st.subheader("Human Gate 1: review the migration plan")
             p = payload["plan"]
             st.write(f"Plan revision {p['revision']}. Target: {p['target']}.")
+            for f in p.get("feedback", []):
+                st.info(f"**The planner's answer to the comment at gate {f['gate']}** (\u201c{f['comment']}\u201d)\n\n"
+                        + "\n".join(f"- {a}." for a in f["answers"]))
             st.dataframe(pd.DataFrame(p["steps"]), width="stretch", hide_index=True)
             st.write(f"Dead code to remove: {len(p['remove_dead_classes'])} classes, "
                      f"{len(p['remove_dead_methods'])} methods, {len(p['remove_dead_branches'])} branches.")
@@ -421,7 +424,8 @@ with tab["Migration pipeline"]:
                 st.dataframe(pd.DataFrame(p["remove_dead_methods"])[["class", "method", "reason"]],
                              width="stretch", hide_index=True)
             who = st.text_input("Reviewer name", me.user.name if SERVER else "", key=f"who-{gk}")
-            comment = st.text_input("Comment (to keep something, write e.g. `keep LegacyHelper.padLeft`)", key=f"comment-{gk}")
+            comment = st.text_input("Comment (when you reject: `keep LegacyHelper.padLeft` keeps it; a class name gets its risk "
+                                    "explained)", key=f"comment-{gk}")
             c1, c2 = st.columns(2)
             if c1.button("Approve plan", type="primary", key="approve"):
                 resume(True, who, comment)

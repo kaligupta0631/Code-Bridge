@@ -5,6 +5,8 @@ from __future__ import annotations
 import re
 from collections import defaultdict
 from contextlib import contextmanager
+from pathlib import Path
+from types import SimpleNamespace
 
 import networkx as nx
 
@@ -163,8 +165,24 @@ def build_call_graph(pm: ProjectModel) -> nx.DiGraph:
             g.add_node(m.key, cls=c.name, kind="method", file=m.file, start=m.start)
             by_name[m.name].add(c.name)
 
+    def nested(cls, t):
+        """Two files may each have a nested class T: inside a file, T is its own one."""
+        own = f"{Path(cls.file).stem}${t}"
+        return own if own in pm.classes and enabled("jee") else t
+
     def resolve(cls, m, recv):
-        return _resolve(pm, cls, m, recv)
+        t = _resolve(pm, cls, m, recv)
+        return t if t is None or t == cls.name else nested(cls, t)
+
+    def declaring(t, name):
+        """The class whose method a call through type t names: t itself or the superclass it inherits from."""
+        sup, seen = t, set()
+        while enabled("jee") and sup in pm.classes and sup not in seen:
+            if f"{sup}.{name}" in g:
+                return sup
+            seen.add(sup)
+            sup = pm.classes[sup].superclass
+        return t
 
     for c in pm.classes.values():
         init = f"{c.name}.<init>"
@@ -176,7 +194,7 @@ def build_call_graph(pm: ProjectModel) -> nx.DiGraph:
                 g.add_edge(init, f"{t}.<init>")
         for m in c.methods:
             for recv, name, _ in m.calls:
-                t = resolve(c, m, recv)
+                t = declaring(resolve(c, m, recv), name)
                 if t is not None:
                     if t in pm.classes and f"{t}.{name}" in g:
                         g.add_edge(m.key, f"{t}.{name}")
@@ -185,7 +203,21 @@ def build_call_graph(pm: ProjectModel) -> nx.DiGraph:
                         g.add_edge(m.key, f"{owner}.{name}")
             for t in m.news:
                 if t in pm.classes:
-                    g.add_edge(m.key, f"{t}.<init>")
+                    g.add_edge(m.key, f"{nested(c, t)}.<init>")
+
+    # field initializers and { } blocks run with the constructor; the static ones as soon as the class is used,
+    # so dead_code() follows them from any reached member of the class (graph attribute class_init)
+    g.graph["class_init"] = defaultdict(set)
+    for c in (pm.classes.values() if enabled("jee") else ()):
+        for static, locs, calls, news in c.init_blocks:
+            targets = {f"{nested(c, t)}.<init>" for t in news if t in pm.classes}
+            for recv, name, _ in calls:
+                t = declaring(resolve(c, SimpleNamespace(locals=locs, params={}), recv), name)
+                owners = [t] if t is not None else by_name.get(name, ())
+                targets |= {f"{o}.{name}" for o in owners if f"{o}.{name}" in g}
+            g.add_edges_from((f"{c.name}.<init>", v) for v in sorted(targets))
+            if static:
+                g.graph["class_init"][c.name] |= targets
 
     # dynamic dispatch: a call through a supertype can reach every override
     for sup, subs in (subtypes(pm).items() if enabled("dispatch") else ()):
@@ -318,6 +350,7 @@ def dead_code(pm: ProjectModel, g: nx.DiGraph) -> dict:
         if n in reached:
             continue
         reached.add(n)
+        frontier += g.graph.get("class_init", {}).get(n.split(".")[0], ())
         # bean accessors are used reflectively (JSP EL, serializers) once the class is used
         if n.endswith(".<init>"):
             c = pm.classes.get(n.split(".")[0])
@@ -662,6 +695,16 @@ def code_security(pm: ProjectModel) -> list:
 # ----------------------------------------------------------------------------
 # risk score per class (Risk agent)
 # ----------------------------------------------------------------------------
+def risk_parts(row: dict) -> list[tuple[str, float]]:
+    """The terms of a class's risk score, each with the words a reviewer reads (pipeline/feedback.py)."""
+    return [(f"highest method complexity {row['max_cc']}", 0.4 * row["max_cc"]),
+            (f"average complexity {row['sum_cc'] / max(row['methods'], 1):.1f}",
+             0.2 * row["sum_cc"] / max(row["methods"], 1)),
+            (f"{row['fan_in']} methods of other classes call it", 0.5 * row["fan_in"]),
+            (f"it calls {row['fan_out']} methods of other classes", 0.3 * row["fan_out"]),
+            (f"{row['smells']} code smells", 2.0 * row["smells"])]
+
+
 def risk_ranking(pm: ProjectModel, g: nx.DiGraph, smell_list: list) -> list:
     smell_count = defaultdict(int)
     for s in smell_list:
@@ -673,10 +716,9 @@ def risk_ranking(pm: ProjectModel, g: nx.DiGraph, smell_list: list) -> list:
         fan_out = len({v for k in keys if k in g for v in g.successors(k) if not v.startswith(c.name + ".")})
         max_cc = max([m.cc for m in c.methods] or [1])
         sum_cc = sum(m.cc for m in c.methods)
-        score = round(0.4 * max_cc + 0.2 * sum_cc / max(len(keys), 1) + 0.5 * fan_in + 0.3 * fan_out
-                      + 2.0 * smell_count[c.name], 2)
-        rows.append({"class": c.name, "file": c.file, "methods": len(keys), "max_cc": max_cc, "sum_cc": sum_cc,
-                     "fan_in": fan_in, "fan_out": fan_out, "smells": smell_count[c.name], "risk": score})
+        row = {"class": c.name, "file": c.file, "methods": len(keys), "max_cc": max_cc, "sum_cc": sum_cc,
+               "fan_in": fan_in, "fan_out": fan_out, "smells": smell_count[c.name]}
+        rows.append({**row, "risk": round(sum(points for _, points in risk_parts(row)), 2)})
     rows.sort(key=lambda r: -r["risk"])
     for r in rows:
         r["level"] = "HIGH" if r["risk"] >= 12 else "MEDIUM" if r["risk"] >= 6 else "LOW"

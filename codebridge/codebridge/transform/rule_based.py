@@ -22,10 +22,11 @@ Rules applied (each one is logged so the reviewer sees why a line changed):
   T12 JDBC inside a servlet/action     -> DataSource injected into the controller
   T13 Iface f = new Impl() in a web class -> kept as a plain field (Impl is not a Spring bean)
   T25 Statement + "... '" + x + "'" query -> PreparedStatement with bound parameters (FR-T4)
+  T26 static Map CACHE = new HashMap() in a bean -> injected thread-safe <Class>State (FR-T5, shared_state.py)
 
-T25 runs after the engine is chosen, on the rules' class and on the model's draft alike, so it is not
-part of the model's units: `transform_project(..., bind_sql=False)` gives the output the model was
-trained on (training/export_pairs.py uses it).
+T25 and T26 run after the engine is chosen, on the rules' class and on the model's draft alike, so they
+are not part of the model's units: `transform_project(..., post_rules=False)` gives the output the model
+was trained on (training/export_pairs.py uses it).
 """
 from __future__ import annotations
 
@@ -36,6 +37,7 @@ from pathlib import Path
 
 from ..analysis.javaparse import _PARSER, txt, walk
 from .members import MODEL_LAYERS, class_name
+from .shared_state import inject_shared_state
 
 SPRING_BOOT_VERSION = "3.3.5"
 
@@ -491,7 +493,7 @@ def apply_rules(layer, text, cls, pkg, e, project_classes, log) -> tuple[str, st
 
 
 def transform_project(legacy_dir, out_dir, analysis: dict, meta: dict, approved_dead: bool = True,
-                      model=None, strict: bool = True, bind_sql: bool = True) -> dict:
+                      model=None, strict: bool = True, post_rules: bool = True) -> dict:
     legacy_dir, out_dir = Path(legacy_dir), Path(out_dir)
     if out_dir.exists():
         shutil.rmtree(out_dir)
@@ -512,9 +514,24 @@ def transform_project(legacy_dir, out_dir, analysis: dict, meta: dict, approved_
         for d in analysis["dead_code"]["dead_branches"]:
             spans_by_file.setdefault(d["file"], []).append((d["start_line"], d["end_line"]))
 
+    sources = {c["file"]: (legacy_dir / c["file"]).read_text() for c in analysis["classes"]}
+
+    def used_elsewhere(cls, field):
+        return any(re.search(rf"\b{cls}\s*\.\s*{field}\b", s) for f, s in sources.items()
+                   if not f.endswith(f"/{cls}.java"))
+
+    def after_engine(text, cls, rule_log):
+        """T25 and T26: returns the class and its new state component, if it needed one."""
+        if not post_rules:
+            return text, None
+        text = bind_sql_parameters(text, cls, rule_log)
+        if f"{cls}State" in project_classes:
+            return text, None
+        return inject_shared_state(text, cls, rule_log, used_elsewhere)
+
     for c in analysis["classes"]:
         rel = c["file"]
-        src = (legacy_dir / rel).read_text()
+        src = sources[rel]
         cls = c["name"]
         if cls in dead_cls:
             log.append(f"{cls}: T1 removed (no path from any entry point)")
@@ -531,8 +548,7 @@ def transform_project(legacy_dir, out_dir, analysis: dict, meta: dict, approved_
         rule_log = []
         new_name, text = apply_rules(layer, text, cls, pkg, e, project_classes, rule_log)
         text = _clean(text)
-        if bind_sql:
-            text = bind_sql_parameters(text, cls, rule_log)
+        text, state = after_engine(text, cls, rule_log)
         if model is not None and layer in MODEL_LAYERS:
             path = e["path"] if layer == "web" and e["web_style"] != "jaxrs" else None
             draft, info = model.migrate_class(layer, inputs[rel], path=path, strict=strict)
@@ -549,8 +565,8 @@ def transform_project(legacy_dir, out_dir, analysis: dict, meta: dict, approved_
                                         "text": text, "log": rule_log}
                 new_name, text = class_name(draft), _clean(draft)
                 rule_log = [f"{cls}: drafted by the model ({info.get('units', 0)} units), parses"]
-                if bind_sql:
-                    text = bind_sql_parameters(text, cls, rule_log)
+                text, draft_state = after_engine(text, cls, rule_log)
+                state = state or draft_state        # the rules' version may come back: it needs its state class
             else:
                 model_stats["fallback"] += 1
                 why = info.get("reason", "rejected")
@@ -565,6 +581,11 @@ def transform_project(legacy_dir, out_dir, analysis: dict, meta: dict, approved_
         if text != src:
             diffs.append({"legacy": rel, "modern": new_rel, "diff": "".join(difflib.unified_diff(
                 src.splitlines(True), text.splitlines(True), fromfile=f"legacy/{rel}", tofile=f"modern/{new_rel}"))})
+        if state:
+            state_rel = rel.rsplit("/", 1)[0] + f"/{cls}State.java"
+            (out_dir / state_rel).write_text(state)
+            diffs.append({"legacy": rel, "modern": state_rel, "diff": "".join(difflib.unified_diff(
+                [], state.splitlines(True), fromfile="/dev/null", tofile=f"modern/{state_rel}"))})
 
     app = out_dir / f"src/main/java/{pkg_path}/Application.java"
     app.write_text(f"""package {pkg};

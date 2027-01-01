@@ -41,7 +41,8 @@ address and the **sign-up code**. Give both to your users; without the code nobo
 
 ## 4. Copy the trained model (optional)
 
-The model is not in git. From the laptop, in the `codebridge` folder:
+The model is not in git. Run `python training/compact_model.py` once first (the 8-bit copy halves the memory the
+worker needs). From the laptop, in the `codebridge` folder:
 
 ```bash
 scp -r models/codebridge-codet5p-220m user@server:Code-Bridge/codebridge/models/

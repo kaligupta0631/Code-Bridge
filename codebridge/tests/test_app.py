@@ -71,6 +71,7 @@ def test_a_reviewer_can_only_decide_the_opened_study_job(app):
     at.button(key="reject").click().run()
     assert not at.exception
     assert "gate 1" in at.info[0].value
+    assert any("planner's answer" in i.value and "LegacyHelper.padLeft: kept" in i.value for i in at.info)
     assert field(at, "Reviewer name").value == "" and field(at, "Comment").value == ""
 
     field(at, "Reviewer name").set_value("AB")
