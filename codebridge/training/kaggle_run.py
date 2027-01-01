@@ -12,6 +12,9 @@ and internet in kernels), then Settings -> API -> Create New Token and save the 
   python training/kaggle_run.py log        # the kernel's log -> workspace/kaggle/output/log.txt (last lines printed)
   python training/kaggle_run.py download   # trained model -> models/codebridge-codet5p-220m
 
+The second model (FR-M4, train_qwen_kaggle.py) uses the same dataset and a kernel of its own, <you>/codebridge-train-qwen:
+  python training/kaggle_run.py all --skip-upload --model qwen [--to <folder>]   # -> models/codebridge-qwen05b
+
 The logistics test set is not uploaded: it is scored on the laptop (training/evaluate_model.py).
 """
 from __future__ import annotations
@@ -27,8 +30,11 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 DATA = ROOT / "training" / "data"
 STAGE = ROOT / "workspace" / "kaggle"
-DATASET, KERNEL = "codebridge-pairs", "codebridge-train"
-MODEL_DIR = ROOT / "models" / "codebridge-codet5p-220m"
+DATASET = "codebridge-pairs"
+# model -> (kernel, training script, folder under models/)
+MODELS = {"codet5": ("codebridge-train", "train_codet5_kaggle.py", "codebridge-codet5p-220m"),
+          "qwen": ("codebridge-train-qwen", "train_qwen_kaggle.py", "codebridge-qwen05b")}
+KERNEL, SCRIPT, MODEL_DIR = *MODELS["codet5"][:2], ROOT / "models" / MODELS["codet5"][2]      # main() sets these
 
 
 def kaggle(*args: str, check: bool = True) -> subprocess.CompletedProcess:
@@ -99,9 +105,9 @@ def train(user: str) -> None:
     d = STAGE / "kernel"
     shutil.rmtree(d, ignore_errors=True)
     d.mkdir(parents=True)
-    shutil.copy(ROOT / "training" / "train_codet5_kaggle.py", d / "train_codet5_kaggle.py")
+    shutil.copy(ROOT / "training" / SCRIPT, d / SCRIPT)
     (d / "kernel-metadata.json").write_text(json.dumps({
-        "id": f"{user}/{KERNEL}", "title": KERNEL, "code_file": "train_codet5_kaggle.py", "language": "python",
+        "id": f"{user}/{KERNEL}", "title": KERNEL, "code_file": SCRIPT, "language": "python",
         "kernel_type": "script", "is_private": "true", "enable_gpu": "true", "enable_tpu": "false",
         "enable_internet": "true", "machine_shape": "NvidiaTeslaT4", "dataset_sources": [f"{user}/{DATASET}"],
         "competition_sources": [], "kernel_sources": [], "model_sources": []}, indent=2))
@@ -131,11 +137,18 @@ def log(user: str, lines: int = 60) -> None:
     print("\n".join(text.splitlines()[-lines:]))
 
 
+def check_target(folder: Path) -> None:
+    """download() replaces this folder, so it may only be new, empty or an earlier model."""
+    if folder.exists() and not (folder.is_dir() and ((folder / "run.json").exists() or not any(folder.iterdir()))):
+        sys.exit(f"{folder} holds something other than a trained model; choose a new folder")
+
+
 def download(user: str) -> None:
+    check_target(MODEL_DIR)
     d = STAGE / "output"
     shutil.rmtree(d, ignore_errors=True)
     kaggle("kernels", "output", f"{user}/{KERNEL}", "-p", str(d))
-    found = next((p.parent for p in d.rglob("config.json") if (p.parent / "run.json").exists()), None)
+    found = next((p.parent for p in d.rglob("run.json")), None)
     if found is None:
         sys.exit("no trained model in the kernel output yet")
     shutil.rmtree(MODEL_DIR, ignore_errors=True)
@@ -145,13 +158,21 @@ def download(user: str) -> None:
         shutil.copy(log, MODEL_DIR / "kaggle_kernel.log")
     print(f"model saved to {MODEL_DIR}")
     print((MODEL_DIR / "run.json").read_text())
+    shutil.rmtree(d, ignore_errors=True)      # a second copy of several hundred MB
 
 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("step", choices=["all", "upload", "train", "status", "log", "download"])
     ap.add_argument("--skip-upload", action="store_true", help="with all: reuse the dataset already on Kaggle")
+    ap.add_argument("--model", choices=list(MODELS), default="codet5")
+    ap.add_argument("--to", help="where download puts the model (default: models/<name>)")
     a = ap.parse_args()
+    global KERNEL, SCRIPT, MODEL_DIR
+    KERNEL, SCRIPT, folder = MODELS[a.model]
+    MODEL_DIR = Path(a.to).expanduser() if a.to else ROOT / "models" / folder
+    if a.step in ("all", "download"):
+        check_target(MODEL_DIR)       # before the training, not after it
     user = username()
     if a.step == "all":
         if not a.skip_upload:

@@ -12,6 +12,8 @@ Times are wall-clock seconds on the laptop's CPU (CODEBRIDGE_MODEL_THREADS, defa
 measure the SRS budget uses (PR5: under 20 s per class on 4 cores).
 
   python training/evaluate_model.py --units 300 --projects 3 [--resume]
+  python training/evaluate_model.py --model ~/tools/codebridge-qwen05b --out workspace/eval/model-eval-qwen --resume
+      # the second model (FR-M4): a folder with a .gguf file is run with llama.cpp (gguf_model.py)
 """
 from __future__ import annotations
 
@@ -37,6 +39,7 @@ from codebridge.transform.members import canonical  # noqa: E402
 from codebridge.transform.model_transformer import (DEFAULT_DIR, MAX_NEW, CodeT5Transformer, Rejected,  # noqa: E402
                                                     compile_check)
 from codebridge.transform.rule_based import transform_project  # noqa: E402
+from training.gguf_model import MAX_NEW as LLAMA_MAX_NEW, GgufTransformer, find_gguf  # noqa: E402
 
 
 def parses(kind: str, text: str) -> bool:
@@ -72,6 +75,7 @@ def eval_units(model, rows: list[dict], log: Path, resume: bool = False) -> tupl
         out.append({"id": r["id"], "layer": r["layer"], "kind": r["kind"], "variant": r["variant"],
                     "source_tokens": r["source_tokens"], "rejected": rej, "parses": bool(text) and parses(r["kind"], text),
                     "exact": text.strip() == r["target"].strip(), "seconds": round(sec, 2),
+                    "repaired": r["source"] in getattr(model, "repaired", ()),
                     "target": r["target"], "output": text})
         sink.write(json.dumps(out[-1]) + "\n")
         sink.flush()
@@ -170,12 +174,19 @@ def main():
     data, out = Path(a.data), Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
     t0 = time.time()
-    model = CodeT5Transformer(Path(a.model), max_new=a.max_new)
+    folder = Path(a.model).expanduser()
+    if find_gguf(folder):
+        model = GgufTransformer(folder, max_new=a.max_new if a.max_new != MAX_NEW else LLAMA_MAX_NEW)
+    else:
+        model = CodeT5Transformer(folder, max_new=a.max_new)
     load_s = round(time.time() - t0, 1)
     rows = [json.loads(line) for line in open(data / "test.jsonl", encoding="utf8")]
     random.Random(0).shuffle(rows)
     unit_res, unit_rows = eval_units(model, rows[:a.units], out / "units.jsonl", resume=a.resume)
     unit_res["decoder_repairs"] = dict(getattr(model, "repairs", {}))
+    if hasattr(model, "repaired"):      # without the placeholder rule these units would be wrong
+        unit_res["exact_match_plain_greedy"] = round(sum(x["exact"] and not x["repaired"] for x in unit_rows)
+                                                     / max(len(unit_rows), 1), 4)
     with open(out / "units.csv", "w", newline="", encoding="utf8") as f:
         w = csv.DictWriter(f, fieldnames=[k for k in unit_rows[0] if k not in ("target", "output")] if unit_rows else [])
         w.writeheader()
@@ -190,12 +201,14 @@ def main():
     before = dict(getattr(model, "repairs", {}))
     jobs = draft_projects(model, picked, work)
     project_repairs = {k: v - before.get(k, 0) for k, v in getattr(model, "repairs", {}).items()}
+    memory = getattr(model, "peak_memory_mb", lambda: None)()
+    getattr(model, "close", lambda: None)()
     del model
     gc.collect()
     proj_res = check_projects(jobs, work, mvn)
     proj_res["decoder_repairs"] = project_repairs
-    run = json.loads((Path(a.model) / "run.json").read_text()) if (Path(a.model) / "run.json").exists() else {}
-    result = {"model": a.model, "load_seconds": load_s, "test_domain": "logistics", "units": unit_res,
+    run = json.loads((folder / "run.json").read_text()) if (folder / "run.json").exists() else {}
+    result = {"model": a.model, "load_seconds": load_s, "peak_memory_mb": memory, "test_domain": "logistics", "units": unit_res,
               "classes": proj_res, "training": {k: run.get(k) for k in ("train_pairs", "epochs", "minutes", "gpu_name",
                                                                          "validation_exact_match_greedy", "final_eval")}}
     (out / "summary.json").write_text(json.dumps(result, indent=2))

@@ -124,12 +124,37 @@ would need a new runtime (ONNX Runtime) or a pre-quantised model file, which mea
 | PR5, model memory under 1 GB | Met with `model-int8.pt` (`training/compact_model.py`, once per trained model): peak 0.83 GB instead of 1.65 GB. 299 of 300 held-out units exact (32-bit: 300); test-418 loses a space (`StringDutyCeilingParam`), does not parse and falls back to the rules. Results: `workspace/eval/model-eval-int8` |
 | PR3, medium project with the model under 5 minutes | Met since 1 Jan 2027 for a typical medium project, narrowly: seed 40 (medium, moderate) takes 253 s, 298 s with loading the model (one run, plugged in, OneDrive nearly idle); 41 of 41 files equal the rules'. It was 359 s with 4 threads and OneDrive busy. One thread is now the default for the 8-bit model, and repeated units are drafted once (113 drafts for 124 units). Estimated from the length of the units: medium 213 to 302 s (18 projects, median 257), large 395 to 421 s (6 projects), plus 15 to 45 s for loading, so the biggest medium projects and all large ones go over |
 
-`pytest tests`: all 173 tests pass (run in parts). OneDrive syncs every file the pipeline writes under `workspace/` and used 3 to 4 cores for
+`pytest tests`: all 178 tests pass (run in parts). OneDrive syncs every file the pipeline writes under `workspace/` and used 3 to 4 cores for
 hours; pause it (or keep the project outside OneDrive) before timing anything. Since 1 Jan 2027 the sandbox talks to the
 local apps directly (`replay.DIRECT`): behind a network proxy the requests to 127.0.0.1 went to the proxy and the run hung.
 
-Left on purpose: OpenRewrite (FR-E2) and the SCARF applications (FR-E6), not downloaded by the owner's decision;
-the Qwen stretch model (FR-M4), optional, needs a download and another GPU training.
+Left on purpose: OpenRewrite (FR-E2) and the SCARF applications (FR-E6), not downloaded by the owner's decision.
+
+**1 Jan 2027: second model (FR-M4), for comparison only.** LoRA on Qwen2.5-Coder 0.5B, same pairs and same held-out
+domain as CodeT5+. The application does not use it.
+
+| Measure (logistics, never seen in training) | CodeT5+ 220M (in the app) | Qwen2.5-Coder 0.5B |
+| --- | --- | --- |
+| Training on one Kaggle T4 | all weights, 78 min | LoRA (8.8 of 503 million values), 59 min |
+| On the laptop | 8-bit, PyTorch, 1 thread, 0.83 GB | 4-bit GGUF, llama.cpp, 4 threads, 540 MB |
+| 300 units exact, plain greedy | 93.7% (32-bit) | 97.3% |
+| 300 units exact, with the placeholder rule | 99.7% (32-bit: 100%) | 97.3% (the rule was never needed) |
+| CodeBLEU, units that parse | 0.9991, 99.7% | 0.9945, 100% |
+| Classes used in 3 projects | 63 of 66 (32-bit; 3 over the input limit) | 63 of 66 (3 do not compile) |
+| `mvn test` of the 3 projects | pass | pass |
+| Same 12 units, same load | 2.0 s per unit | 5.4 s per unit |
+
+- Qwen counts long `INSERT` placeholder lists correctly, CodeT5+'s one weak spot. Its own 8 misses are all in web
+  classes: five declare a variable twice, two leave an `out.print`, one writes the annotation `Delete`. All parse; the
+  compile check has to catch them.
+- The 3 classes that do not compile are the same 3 that are over CodeT5+'s input limit (web classes of seed 25 with a method
+  of 797 to 802 CodeT5+ tokens; the training pairs end at 768). Qwen accepts the length but leaves
+  `String id = request.getParameter("id");` in each, and nothing else differs from the rules' class.
+- The 4-bit file lives outside the repository and OneDrive in `~/tools/codebridge-qwen05b` (also in the private kernel
+  `codebridge-train-qwen`), llama.cpp b13880 in `~/tools/llama.cpp`. Results: `workspace/eval/model-eval-qwen`; the laptop
+  slept twice during that run, so use `speed.txt` there for times, not `seconds_per_class`.
+- Kaggle shows a kernel's log only after it has ended. The preflight of the script finds tool and memory problems in the
+  first two minutes.
 
 **30 Dec: gate study finished (FR-E7).** `study-01` to `study-10` are reviewed at both gates and published.
 

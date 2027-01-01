@@ -50,6 +50,8 @@ python scripts/gate_study.py prepare|status|report                     # FR-E7 (
 python scripts/report_figures.py                                       # FR-E8: CSV + charts -> workspace/results/report
 python scripts/callgraph_recall.py workspace/staging/daytrader7-modern --source workspace/real/daytrader7  # FR-A11 (needs javap)
 python training/compact_model.py                                       # model-int8.pt: less memory, faster (PR3, PR5)
+python training/kaggle_run.py all --skip-upload --model qwen --to ~/tools/codebridge-qwen05b   # second model (FR-M4), comparison only
+python training/evaluate_model.py --model ~/tools/codebridge-qwen05b --out workspace/eval/model-eval-qwen --resume   # needs llama.cpp in ~/tools
 ```
 
 Model work needs `training/requirements.txt` (PyTorch CPU, transformers 4.57.6, kaggle; codebleu with `--no-deps`). Without them, or without `models/codebridge-codet5p-220m`, the pipeline runs the rules only.
@@ -96,7 +98,8 @@ codebridge/
                feedback.py   what the planner does with reviewer comments (keep ..., risk explained, or "not understood")
 app.py, cli.py  UI (with the Experiments dashboard, FR-U4) and CLI; server_app.py = app.py behind the sign-in
 deploy/         Dockerfile (web, worker), compose.yaml, Caddyfile, maven-mirror.conf, setup.sh, smoke_test.sh, backup.sh
-training/       export_pairs.py (member-level pairs), train_codet5_kaggle.py, kaggle_run.py, evaluate_model.py
+training/       export_pairs.py (member-level pairs), train_codet5_kaggle.py, kaggle_run.py, evaluate_model.py;
+                second model for comparison (FR-M4): train_qwen_kaggle.py (LoRA -> 4-bit GGUF), gguf_model.py (llama.cpp on 127.0.0.1)
 scripts/        batch_eval.py, make_dataset.py (FR-G13/15), release_check.py (FR-G14), real_eval.py (FR-E6),
                 realism.py (FR-E4), ablation.py (FR-E2/E3), gate_study.py (FR-E7), report_figures.py (FR-E8)
 docs/           gate_study.md: one-page sheet for the gate-study reviewers; deploy.md: the server version; codespaces.md: the same in a
@@ -129,6 +132,7 @@ Pipeline order: ingestion → comprehension → dependency_graph → risk_deadco
 - **Adding a smell or dead-code kind:** inject it with markers in the generator, detect it in `analyzers.py`, add a test, and check `batch_eval.py`.
 - **Adding a transformation rule:** a separate function in `rule_based.py`, a new `T<n>` id appended to `log`, and a test. Keep every rule one method in, one method out (plus the class header): the model's units rely on it, and `test_perfect_drafts_are_used_and_match_the_rules` checks it. A rule that changes the units' targets needs a new pair export and retraining. T25 (string-built SQL -> PreparedStatement, FR-T4) and T26 (static collections -> injected `<Class>State` bean, FR-T5) are the exception by design: they run after the engine is chosen, on the rules' class and the model's draft alike, and `export_pairs.py` calls `transform_project(..., post_rules=False)`, so the pairs stay the ones the model was trained on.
 - **Model units (FR-M1).** The model sees a class as its header (`migrate <layer> header[ path=/x][ jdbc]: ...`) and each method that uses a legacy API (`migrate <layer> method: ...`, `LEGACY_API` in `members.py`); other methods are kept. The export, the Kaggle script and the decoder share `MAX_SOURCE`/`MAX_NEW`; changing the prompt format, the unit split or the limits means a new export and a new model. Only web, service and DAO classes go to the model. Tests set `CODEBRIDGE_MODEL` to an empty folder and use stand-in models; only the decoder tests need torch (skipped without them).
+- **Second model (FR-M4).** Qwen2.5-Coder 0.5B is ours too (LoRA on the same pairs) and only compared with CodeT5+ in `evaluate_model.py`. The application never loads it: `codebridge/` must not import `training/`. `SEP` must be the same in `train_qwen_kaggle.py` and `gguf_model.py` (a test checks it).
 - **Decoder.** Greedy with copy look-ahead (output identical to plain greedy), plus one enforced invariant: an `INSERT ... VALUES (?, ...)` gets one `?` per column (`close_placeholders`, `fill_placeholders`). Do not add other output rewrites without measuring them separately, as `evaluate_model.py` does (`decoder_repairs`). The pipeline frees the model after the transformation step (`unload_model()`); keep it that way on 8 GB laptops. `model-int8.pt` (one thread) is used when it is there; `CODEBRIDGE_MODEL_COMPACT=0` gives the 32-bit weights (four threads), which every result before 30 Dec used.
 - **Reviewer comments.** `pipeline/feedback.py` reads the comments of all earlier decisions: `keep` stays in force for every later plan and brings along the dead code the kept item needs to compile (`also_needed()` in `analyzers.py`), and each comment of the latest rejected plan gets an answer in `plan["feedback"]`, shown at Gate 1. It is text matching only; never add a model there.
 - **Agents** are plain functions `(state) -> partial state dict`. Keep heavy objects (tree-sitter nodes, graphs) out of the state; re-run `ingest()` inside the agent instead. State must stay JSON-serialisable for the checkpointer. Append to `events` with `ev(agent, msg)`.
