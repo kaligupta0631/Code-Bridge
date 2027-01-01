@@ -280,8 +280,9 @@ Status: **Done** = in the 10 Dec demo, **Partial**, **Todo**.
 | PR5 | Model inference under 1 GB RAM and under 20 seconds per class on 4 CPU cores. |
 
 Measured on the reference laptop (i5-1235U, 8 GB): PR1 met (0.24 s for 6,167 lines). PR2 met (4.2 s for DayTrader, 15,374
-lines). PR3 met for the rules (0.45 s) and for small projects with the model (2 to 3 minutes), not for medium ones (5.5 to 6
-minutes). PR4 met on a medium project with the model (Python and Java together peaked at 0.7 GB of resident memory). PR5 met
+lines). PR3 met for the rules (0.45 s) and, with the 8-bit model, for small and typical medium projects (253 s, 298 s with loading);
+the biggest medium projects (about 300 s plus loading) and large ones (about 400 s, both estimated) go over. PR4 met on a
+medium project with the model (Python and Java together peaked at 0.7 GB of resident memory). PR5 met
 with the 8-bit model (peak 0.83 GB, 13 s per class).
 
 ### 3.4 Software quality attributes
