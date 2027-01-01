@@ -120,12 +120,13 @@ would need a new runtime (ONNX Runtime) or a pre-quantised model file, which mea
 | --- | --- |
 | FR-T5, static mutable state | Rule T26 (`transform/shared_state.py`): static collections of a bean move to an injected `<Class>State` component. Synchronized collections, not concurrent ones, because those reject null keys. `new XService()` still works for the characterization tests. Runs after the engine like T25; `transform_project(..., post_rules=False)` (was `bind_sql=False`) switches both off for the model's pairs. 5 held-out projects, rules only: 347/347 tests, 1,029/1,029 responses, 174/174 rules (`workspace/results-t26/` in the deploy worktree) |
 | FR-A11, symbol solver | Not needed. `scripts/callgraph_recall.py` takes javac's own call instructions as the reference: 1,290 of 1,290 calls between project methods found on DayTrader (recall 1.00, precision 0.37). Fixed on the way: calls in static blocks and field initializers, calls to inherited methods, nested classes with the same name in two files. DayTrader findings unchanged; `batch_eval.py` still 1.0 at every size and difficulty; with all analyses off the scores equal the M1 analyzer's |
-| FR-T2, reviewer comments | `pipeline/feedback.py`: a rejection is always answered at the next Gate 1. The study's two real questions ("Ddbutil risk is very high", "why legacyHelper have high risk now") now get the numbers behind the score |
+| FR-T2, reviewer comments | `pipeline/feedback.py`: a rejection is always answered at the next Gate 1. The study's two real questions ("Ddbutil risk is very high", "why legacyHelper have high risk now") now get the numbers behind the score. Since 1 Jan 2027 a kept item keeps the dead code it needs (`analyzers.also_needed`): in the demo rehearsal `keep DepositDao.deleteAllLegacy` still removed the helper that method calls, and the migrated project did not compile |
 | PR5, model memory under 1 GB | Met with `model-int8.pt` (`training/compact_model.py`, once per trained model): peak 0.83 GB instead of 1.65 GB. 299 of 300 held-out units exact (32-bit: 300); test-418 loses a space (`StringDutyCeilingParam`), does not parse and falls back to the rules. Results: `workspace/eval/model-eval-int8` |
 | PR3, medium project with the model under 5 minutes | Met since 1 Jan 2027 for a typical medium project, narrowly: seed 40 (medium, moderate) takes 253 s, 298 s with loading the model (one run, plugged in, OneDrive nearly idle); 41 of 41 files equal the rules'. It was 359 s with 4 threads and OneDrive busy. One thread is now the default for the 8-bit model, and repeated units are drafted once (113 drafts for 124 units). Estimated from the length of the units: medium 213 to 302 s (18 projects, median 257), large 395 to 421 s (6 projects), plus 15 to 45 s for loading, so the biggest medium projects and all large ones go over |
 
-`pytest tests`: all 171 tests pass (run in parts). OneDrive syncs every file the pipeline writes under `workspace/` and used 3 to 4 cores for
-hours; pause it (or keep the project outside OneDrive) before timing anything.
+`pytest tests`: all 173 tests pass (run in parts). OneDrive syncs every file the pipeline writes under `workspace/` and used 3 to 4 cores for
+hours; pause it (or keep the project outside OneDrive) before timing anything. Since 1 Jan 2027 the sandbox talks to the
+local apps directly (`replay.DIRECT`): behind a network proxy the requests to 127.0.0.1 went to the proxy and the run hung.
 
 Left on purpose: OpenRewrite (FR-E2) and the SCARF applications (FR-E6), not downloaded by the owner's decision;
 the Qwen stretch model (FR-M4), optional, needs a download and another GPU training.
@@ -503,12 +504,14 @@ python scripts/report_figures.py                       # FR-E8: CSV + charts -> 
 
 Evaluation runtime: analysis alone takes about 1.5 s per project; `--pmd` adds about 5 s and `--scanners` about 10 s (each starts PMD, OSV-Scanner or Semgrep once per project). Scanner results do not depend on the level, so run `--scanners` once.
 
-Demo script for the viva (about 5 minutes):
+Demo script for the viva (about 10 minutes with the model, rehearsed without internet on 1 Jan 2027):
 
-1. Generate seed 42, banking. Show a servlet, the pom.xml with old libraries, and the ground truth.
+1. Generate seed 42, banking, small, moderate. Show a servlet, the pom.xml with old libraries, and the ground truth.
 2. Run the analysis. Point out the no-callers baseline missing dead code that only dead code calls.
-3. Start migration. At Gate 1, reject with `keep LegacyHelper.padLeft` and show plan v2. Approve.
-4. At Gate 2, show a servlet → controller diff, CVEs dropping to 0, the remaining SQL-injection finding, and rules preserved. Approve and download the zip.
+3. Start the migration with the tests and the sandbox `local`. At Gate 1, reject with "Why is DbUtil high risk? Please
+   keep DepositDao.deleteAllLegacy" and show the answer in plan 2. Approve, and explain the pipeline while the model works.
+4. At Gate 2, show a servlet → controller diff, CVEs dropping to 0, the open findings, the preserved responses and rules.
+   Approve and download the zip.
 
 ## 3. Code map
 

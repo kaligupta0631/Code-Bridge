@@ -22,11 +22,12 @@ import subprocess
 import tempfile
 import time
 import urllib.error
-import urllib.request
 import uuid
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
+
+from codebridge.sandbox.replay import DIRECT
 
 DOCKER_DIR = Path(__file__).parent / "docker"
 IMAGE_VERSION = "3"   # bump when a Dockerfile or run.sh changes
@@ -118,7 +119,7 @@ def wait_http(url: str, timeout: float, alive=lambda: True) -> None:
         if not alive():
             raise SandboxError("the app stopped before it answered")
         try:
-            urllib.request.urlopen(url, timeout=5).close()
+            DIRECT.open(url, timeout=5).close()
             return
         except urllib.error.HTTPError:
             return

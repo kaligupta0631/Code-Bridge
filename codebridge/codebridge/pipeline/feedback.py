@@ -1,7 +1,8 @@
 """What the planner does with the reviewers' comments (FR-T2). Plain text matching, no language model.
 
 Three things are understood, and every rejected plan gets an answer the reviewer sees at the next gate:
-  - `keep <Class>`, `keep <method>` or `keep <Class.method>`: the item stays in the migrated project;
+  - `keep <Class>`, `keep <method>` or `keep <Class.method>`: the item stays in the migrated project, together with
+    the dead code it needs to compile;
   - a class name anywhere else ("why is DbUtil high risk?"): its risk score is explained;
   - anything else: the answer says that nothing changed and what can be written instead.
 Names may differ in case or by a small typo; the answer then says how the name was read.
@@ -42,9 +43,10 @@ def explain_risk(row: dict) -> str:
             "sets the order of the migration and says where to look closely; it does not change the class")
 
 
-def read_comments(reviews: list, risk: dict, class_names: list) -> tuple[set, list]:
+def read_comments(reviews: list, risk: dict, class_names: list, needed=lambda name: []) -> tuple[set, list]:
     """(names to keep, answers). `reviews` are all gate decisions so far; only those on the latest plan are
-    answered, but a `keep` stays in force for every later plan."""
+    answered, but a `keep` stays in force for every later plan. `needed(name)` lists the dead code that must stay
+    with a kept item (analyzers.also_needed)."""
     dead = risk["dead_code"]
     methods = {f"{d['class']}.{d['method']}" for d in dead["dead_methods"]}
     short = {}
@@ -69,8 +71,10 @@ def read_comments(reviews: list, risk: dict, class_names: list) -> tuple[set, li
                     said.append(f"\"{word}\": no class or removed method has this name, so nothing was kept for it")
                 for f in found:
                     if f in methods or f in removed:
-                        keep.add(f)
-                        said.append(f"{_read_as(word, f) if '.' in word or f in classes else f}: kept")
+                        also = needed(f)
+                        keep |= {f, *also}
+                        said.append(f"{_read_as(word, f) if '.' in word or f in classes else f}: kept"
+                                    + (f", together with {', '.join(also)}, which it needs" if also else ""))
                     else:
                         said.append(f"{_read_as(word, f)}: the plan was not going to remove it")
         if r["approved"] or r["plan_revision"] != latest or not text.strip():

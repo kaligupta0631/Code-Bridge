@@ -31,8 +31,8 @@ from langgraph.checkpoint.sqlite import SqliteSaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command, interrupt
 
-from ..analysis.analyzers import (build_call_graph, business_rules, dead_code, entry_points, jee_entry_points,
-                                  risk_ranking, smells)
+from ..analysis.analyzers import (also_needed, build_call_graph, business_rules, dead_code, entry_points,
+                                  jee_entry_points, risk_ranking, smells)
 from ..analysis.javaparse import ingest
 from ..sandbox.check import golden_check, summary as golden_summary
 from ..sandbox.runner import docker_available, docker_maven_test, isolated, maven
@@ -159,8 +159,15 @@ TARGET = {"model": "unchanged POJO", "util": "plain helper (dead methods removed
 
 
 def planner_agent(s: JobState):
-    risk = s["risk"]
-    keep, answers = read_comments(s.get("reviews") or [], risk, [c["name"] for c in s["ingestion"]["class_list"]])
+    risk, parsed = s["risk"], []
+
+    def needed(name):       # parsed once, and only when a reviewer keeps something
+        if not parsed:
+            pm = ingest(s["project_dir"])
+            parsed.extend((pm, build_call_graph(pm)))
+        return also_needed(*parsed, risk["dead_code"], name)
+
+    keep, answers = read_comments(s.get("reviews") or [], risk, [c["name"] for c in s["ingestion"]["class_list"]], needed)
     dead_classes = [d for d in risk["dead_code"]["dead_classes"] if d["class"] not in keep]
     dead_methods = [d for d in risk["dead_code"]["dead_methods"]
                     if f"{d['class']}.{d['method']}" not in keep and d["class"] not in keep]

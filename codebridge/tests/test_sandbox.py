@@ -146,6 +146,18 @@ def test_replay_and_compare(project):
     assert rp.same({"status": 500, "body": "<html>a"}, {"status": 500, "body": "{json}"})   # error pages differ
 
 
+def test_a_network_proxy_is_not_used_for_the_local_apps(project, monkeypatch):
+    """Behind a proxy (a college network) the requests to 127.0.0.1 went to it and the run hung for minutes."""
+    for k in ("HTTP_PROXY", "http_proxy"):
+        monkeypatch.setenv(k, "http://127.0.0.1:9")
+    for k in ("NO_PROXY", "no_proxy"):
+        monkeypatch.delenv(k, raising=False)
+    cases = rp.load_cases(project[0])["cases"][:3]
+    with fake_app(cases) as app:
+        runner.wait_http(app.base_url, 3)
+        assert rp.replay(app.base_url, cases) == [c["expected"] for c in cases]
+
+
 def test_golden_check_records_replays_and_caches(project, migrated, monkeypatch, tmp_path):
     p, _ = project
     cases = rp.load_cases(p)["cases"]

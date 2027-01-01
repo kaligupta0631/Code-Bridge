@@ -1,7 +1,8 @@
 """FR-T2: what the planner does with reviewer comments (pipeline/feedback.py)."""
 from langgraph.types import Command
 
-from codebridge.analysis.analyzers import risk_parts
+from codebridge.analysis.analyzers import also_needed, build_call_graph, dead_code, risk_parts
+from codebridge.analysis.javaparse import ingest
 from codebridge.generator.generate import generate
 from codebridge.pipeline.feedback import HOW_TO, read_comments
 from codebridge.pipeline.graph import build_graph, job_config, pending_interrupt
@@ -71,14 +72,43 @@ def test_the_next_gate_shows_the_answers(tmp_path):
     first = g.invoke({"project_dir": str(p), "staging_dir": str(tmp_path / "s"), "output_dir": str(tmp_path / "o"),
                       "meta": gt["meta"], "run_maven": False, "events": []}, cfg)
     assert pending_interrupt(first)["plan"]["feedback"] == []
-    dead = first["plan"]["remove_dead_methods"][0]
-    name = f"{dead['class']}.{dead['method']}"
+    names = [f"{d['class']}.{d['method']}" for d in first["plan"]["remove_dead_methods"]]
+    name = next(n for n in names if n.endswith(".deleteAllLegacy"))
+    helper = name.replace("deleteAllLegacy", "purgeQuery")       # private, and only deleteAllLegacy calls it
+    assert helper in names
     res = g.invoke(Command(resume={"approved": False, "reviewer": "a", "comment": "why is DbUtil so high"}), cfg)
     plan = pending_interrupt(res)["plan"]
     assert plan["feedback"][0]["answers"][0].startswith("DbUtil: risk ")
     assert plan["remove_dead_methods"] == first["plan"]["remove_dead_methods"]
-    g.invoke(Command(resume={"approved": False, "reviewer": "a", "comment": f"keep {name}"}), cfg)
+    res = g.invoke(Command(resume={"approved": False, "reviewer": "a", "comment": f"keep {name}"}), cfg)
+    assert pending_interrupt(res)["plan"]["feedback"][0]["answers"] == [
+        f"{name}: kept, together with {helper}, which it needs"]
     res = g.invoke(Command(resume={"approved": False, "reviewer": "a", "comment": "still not sure"}), cfg)
     plan = pending_interrupt(res)["plan"]
-    assert plan["revision"] == 4 and plan["kept_by_reviewer"] == [name] and plan["feedback"][0]["answers"] == [HOW_TO]
-    assert name not in {f"{d['class']}.{d['method']}" for d in plan["remove_dead_methods"]}
+    assert plan["revision"] == 4 and plan["kept_by_reviewer"] == [name, helper] and plan["feedback"][0]["answers"] == [HOW_TO]
+    assert not {name, helper} & {f"{d['class']}.{d['method']}" for d in plan["remove_dead_methods"]}
+
+
+def test_a_kept_item_keeps_the_dead_code_it_needs(tmp_path):
+    """Found in the demo rehearsal of 1 Jan 2027: `keep X.deleteAllLegacy` removed the helper it calls, and the
+    migrated project did not compile."""
+    src = {"Live": "public class Live extends javax.servlet.http.HttpServlet { protected void doGet() { } "
+                   "private void a() { b(); } private void b() { new Old().work(1); } private void c() { } }",
+           "Old": "public class Old extends Base { public void work(int n) { } public Odd odd() { return null; } }",
+           "Base": "public class Base { public void work(int n) { } }", "Odd": "public class Odd { }",
+           "Alone": "public class Alone { public void x() { } }"}
+    for n, body in src.items():
+        f = tmp_path / f"src/main/java/p/{n}.java"
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_text("package p;\n" + body)
+    web = tmp_path / "src/main/webapp/WEB-INF/web.xml"
+    web.parent.mkdir(parents=True)
+    web.write_text("<web-app><servlet><servlet-name>l</servlet-name><servlet-class>p.Live</servlet-class></servlet></web-app>")
+    (tmp_path / "pom.xml").write_text("<project><artifactId>x</artifactId></project>")
+    pm = ingest(tmp_path)
+    g = build_call_graph(pm)
+    dead = dead_code(pm, g)
+    assert {d["class"] for d in dead["dead_classes"]} == {"Old", "Base", "Odd", "Alone"}
+    assert also_needed(pm, g, dead, "Live.a") == ["Base", "Live.b", "Odd", "Old"]   # calls, superclass, return type
+    assert also_needed(pm, g, dead, "Live.c") == []
+    assert also_needed(pm, g, dead, "Alone.x") == ["Alone"]                         # no method without its class

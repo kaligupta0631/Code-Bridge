@@ -394,6 +394,35 @@ def dead_code(pm: ProjectModel, g: nx.DiGraph) -> dict:
             "dead_classes": dead_classes, "dead_branches": dead_branches}
 
 
+def also_needed(pm: ProjectModel, g: nx.DiGraph, dead: dict, name: str) -> list:
+    """Dead code that must stay when a reviewer keeps `name` (a class or Class.method), or the project would not
+    compile: what the kept code calls, creates or names, the methods it overrides or that override it, and so on."""
+    gone = {d["class"] for d in dead["dead_classes"]}
+    unused = {f"{d['class']}.{d['method']}" for d in dead["dead_methods"]}
+    need, todo = {name}, [name]
+    while todo:
+        cls, _, method = todo.pop().partition(".")
+        c = pm.classes.get(cls)
+        if c is None:
+            continue
+        if method and cls in gone:                       # a method cannot stay without its class
+            found = {cls}
+        else:
+            kept = [m for m in c.methods if not method or m.name == method]
+            nodes = [m.key for m in kept] + ([] if method else [f"{cls}.<init>"])
+            found = {v for n in nodes if n in g for v in g.successors(n)}
+            found |= {u for n in nodes if n in g for u in g.predecessors(n) if g.edges[u, n].get("dispatch")}
+            found |= set(g.graph.get("class_init", {}).get(cls, ()))
+            words = {w for n in ([m.node for m in kept] if method else [c.node]) for w in re.findall(r"\w+", txt(n))}
+            found |= gone & words
+        for v in found:
+            v = v.split(".")[0] if v.split(".")[0] in gone else v
+            if v not in need and (v in gone or v in unused):
+                need.add(v)
+                todo.append(v)
+    return sorted(need - {name})
+
+
 def naive_dead_code(pm: ProjectModel, g: nx.DiGraph) -> list:
     """Baseline: a method is dead if nothing calls it (no transitive reasoning)."""
     eps = entry_points(pm)

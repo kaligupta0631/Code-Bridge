@@ -14,6 +14,8 @@ from pathlib import Path
 
 CASES_FILE = Path("golden_master") / "cases.json"
 MAX_MISMATCHES = 25
+# The apps run on this machine: never through a proxy of the network (Windows or HTTP_PROXY settings)
+DIRECT = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
 def load_cases(project: str | Path) -> dict | None:
@@ -33,7 +35,7 @@ def call(base_url: str, req: dict, translate=lambda p: p, timeout: float = 30) -
     data = b"" if req["method"] in ("POST", "PUT") else None
     r = urllib.request.Request(url_of(base_url, req, translate), data=data, method=req["method"])
     try:
-        with urllib.request.urlopen(r, timeout=timeout) as resp:
+        with DIRECT.open(r, timeout=timeout) as resp:
             return {"status": resp.status, "body": resp.read().decode("utf-8", "replace")}
     except urllib.error.HTTPError as e:
         return {"status": e.code, "body": e.read().decode("utf-8", "replace")}
